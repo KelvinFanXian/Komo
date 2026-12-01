@@ -21,6 +21,7 @@
 - 服务目录末尾的复制图标已完成窗口视觉检查；真实点击后，剪贴板字符串与该服务完整 worktree 路径一致。
 - 圆框双眼新版图标：图像生成后清理外围透明边缘；128 px 缩略图确认双眼仍清晰。Release 打包、`codesign --verify --deep --strict` 通过；安装版 `.icns` 与构建产物逐字节一致，并从 `/Applications/Komo.app` 启动。
 - 服务类型图标与图形化操作：`swift test --disable-sandbox` 的 7 项测试通过，Release 构建及签名通过；安装版窗口中实测 Node.js 显示绿色六边形、Java 显示橙色咖啡杯、Redis 显示红色层叠图标，服务和分支操作按钮均为图标样式。
+- 无当前分支目录：现场核对两个 worktree 的 `git branch --show-current` 均为空、worktree 记录为 detached；端口 5180 与 48091 的扫描测试分别确认分支为空。新版不再构造“游离 HEAD · 哈希”，改用独立目录分组；新增回归测试确保两个目录不会合并，全部 8 项测试通过。原临时 worktree 随后被清理，安装版窗口未能复现这两个目录的标题；构建、签名与安装启动通过。
 - 已将完成的首版快进合入 `main`，通过 SSH 首次推送到 `KelvinFanXian/Komo`；后续按 `AGENTS.md` 在 `main` 中文提交并推送。
 
 ## 待人工走查

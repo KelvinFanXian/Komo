@@ -23,16 +23,20 @@ final class MonitorStore: ObservableObject {
         services.filter { !hiddenServices.contains(hideKey(for: $0)) }
     }
 
-    var branches: [String] {
-        Array(Set(visibleServices.map(\.branch))).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    var groups: [ServiceGroup] {
+        Array(Set(visibleServices.map(\.group))).sorted {
+            let order = $0.title.localizedStandardCompare($1.title)
+            if order != .orderedSame { return order == .orderedAscending }
+            return $0.sortKey < $1.sortKey
+        }
     }
 
-    func services(in branch: String, matching search: String) -> [MonitoredService] {
+    func services(in group: ServiceGroup, matching search: String) -> [MonitoredService] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         return visibleServices.filter { service in
-            guard service.branch == branch else { return false }
+            guard service.group == group else { return false }
             guard !query.isEmpty else { return true }
-            return [service.repositoryName, service.worktree, service.command, service.branch,
+            return [service.repositoryName, service.worktree, service.command, group.title,
                     service.ports.map(String.init).joined(separator: ",")]
                 .contains { $0.localizedCaseInsensitiveContains(query) }
         }

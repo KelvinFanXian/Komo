@@ -26,6 +26,30 @@ enum ServiceRuntime: Equatable {
     }
 }
 
+enum ServiceGroup: Hashable, Sendable {
+    case branch(String)
+    case directory(String)
+
+    var isBranch: Bool {
+        if case .branch = self { return true }
+        return false
+    }
+
+    var title: String {
+        switch self {
+        case .branch(let name): name
+        case .directory(let path): URL(fileURLWithPath: path).lastPathComponent
+        }
+    }
+
+    var sortKey: String {
+        switch self {
+        case .branch(let name): "branch:\(name)"
+        case .directory(let path): "directory:\(path)"
+        }
+    }
+}
+
 struct ListeningProcess: Sendable, Equatable {
     let pid: Int32
     let command: String
@@ -44,6 +68,7 @@ struct MonitoredService: Identifiable, Sendable, Equatable {
     let addresses: [String]
 
     var id: Int32 { pid }
+    var group: ServiceGroup { branch.isEmpty ? .directory(worktree) : .branch(branch) }
     var runtime: ServiceRuntime { ServiceRuntime(command: command) }
     var repositoryName: String { URL(fileURLWithPath: worktree).lastPathComponent }
     var primaryPort: Int? { ports.first }

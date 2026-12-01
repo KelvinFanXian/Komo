@@ -89,26 +89,22 @@ enum ServiceScanner {
                   ServiceScope.includes(worktree: worktree, selectedRoot: filter, home: home),
                   let branch = CommandOutput.read("/usr/bin/git", ["-C", worktree, "branch", "--show-current"])?
                     .trimmingCharacters(in: .whitespacesAndNewlines) else { continue }
-            let shownBranch: String
-            if branch.isEmpty {
-                let hash = CommandOutput.read("/usr/bin/git", ["-C", worktree, "rev-parse", "--short", "HEAD"])?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? "未知"
-                shownBranch = "游离 HEAD · \(hash)"
-            } else {
-                shownBranch = branch
-            }
             services.append(MonitoredService(
                 pid: process.pid,
                 command: process.command,
                 userID: process.userID,
                 worktree: worktree,
-                branch: shownBranch,
+                branch: branch,
                 ports: process.ports,
                 addresses: process.addresses
             ))
         }
         return services.sorted {
-            if $0.branch != $1.branch { return $0.branch.localizedStandardCompare($1.branch) == .orderedAscending }
+            if $0.group != $1.group {
+                let order = $0.group.title.localizedStandardCompare($1.group.title)
+                if order != .orderedSame { return order == .orderedAscending }
+                return $0.group.sortKey < $1.group.sortKey
+            }
             if $0.worktree != $1.worktree { return $0.worktree < $1.worktree }
             return $0.pid < $1.pid
         }

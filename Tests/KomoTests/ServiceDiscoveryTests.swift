@@ -45,6 +45,24 @@ final class ServiceDiscoveryTests: XCTestCase {
         XCTAssertTrue(original.matchesForStop(original))
     }
 
+    func testDetachedWorktreesRemainSeparateDirectoryGroups() {
+        let admin = MonitoredService(pid: 42, command: "node", userID: 501,
+                                     worktree: "/project/smt-fix-admin-ui", branch: "",
+                                     ports: [5180], addresses: ["127.0.0.1:5180"])
+        let api = MonitoredService(pid: 43, command: "java", userID: 501,
+                                   worktree: "/project/smt-fix-api", branch: "",
+                                   ports: [48091], addresses: ["127.0.0.1:48091"])
+        let checkedOut = MonitoredService(pid: 44, command: "node", userID: 501,
+                                          worktree: "/project/other", branch: "test",
+                                          ports: [5182], addresses: ["127.0.0.1:5182"])
+
+        XCTAssertEqual(admin.group, .directory(admin.worktree))
+        XCTAssertEqual(admin.group.title, "smt-fix-admin-ui")
+        XCTAssertEqual(api.group, .directory(api.worktree))
+        XCTAssertNotEqual(admin.group, api.group)
+        XCTAssertEqual(checkedOut.group, .branch("test"))
+    }
+
     func testDefaultScopeExcludesPackageManagersOutsideHome() {
         let home = "/Users/developer"
         XCTAssertFalse(ServiceScope.includes(worktree: "/opt/homebrew", selectedRoot: nil, home: home))

@@ -113,24 +113,24 @@ struct DashboardView: View {
     @State private var searchFrame: CGRect = .zero
     @FocusState private var searchFocused: Bool
     @State private var clickMonitor: Any?
-    @State private var collapsedBranches: Set<String> = []
+    @State private var collapsedGroups: Set<ServiceGroup> = []
     @State private var pendingStop: StopRequest?
 
     private enum StopRequest {
         case service(MonitoredService)
-        case branch(String, [MonitoredService])
+        case group(ServiceGroup, [MonitoredService])
 
         var services: [MonitoredService] {
             switch self {
             case .service(let service): [service]
-            case .branch(_, let services): services
+            case .group(_, let services): services
             }
         }
 
         var actionTitle: String {
             switch self {
             case .service: "停止服务"
-            case .branch: "关闭分支服务"
+            case .group(let group, _): group.isBranch ? "关闭分支服务" : "关闭目录服务"
             }
         }
 
@@ -138,15 +138,16 @@ struct DashboardView: View {
             switch self {
             case .service(let service):
                 return "\(service.repositoryName) · PID \(service.pid) · 端口 \(service.ports.map(String.init).joined(separator: ", "))。操作前会重新核对进程身份。"
-            case .branch(let branch, let services):
+            case .group(let group, let services):
                 let names = services.map { "\($0.repositoryName):\($0.ports.map(String.init).joined(separator: ","))" }
-                return "\(branch) 的 \(services.count) 个服务：\(names.joined(separator: "、"))。将逐个核对进程身份后停止。"
+                let scope = group.isBranch ? "分支" : "目录"
+                return "\(scope) \(group.title) 的 \(services.count) 个服务：\(names.joined(separator: "、"))。将逐个核对进程身份后停止。"
             }
         }
     }
 
     private var visibleCount: Int {
-        store.branches.reduce(0) { $0 + store.services(in: $1, matching: search).count }
+        store.groups.reduce(0) { $0 + store.services(in: $1, matching: search).count }
     }
 
     var body: some View {
@@ -158,10 +159,10 @@ struct DashboardView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 24) {
-                        ForEach(store.branches, id: \.self) { branch in
-                            let items = store.services(in: branch, matching: search)
+                        ForEach(store.groups, id: \.self) { group in
+                            let items = store.services(in: group, matching: search)
                             if !items.isEmpty {
-                                branchSection(branch, items: items)
+                                groupSection(group, items: items)
                             }
                         }
                         if visibleCount == 0 {
@@ -226,7 +227,7 @@ struct DashboardView: View {
     private var header: some View {
         HStack {
             Spacer()
-            TextField("搜索分支、项目或端口", text: $search)
+            TextField("搜索分支、目录或端口", text: $search)
                 .textFieldStyle(.roundedBorder)
                 .controlSize(.small)
                 .frame(width: 220)
@@ -274,22 +275,23 @@ struct DashboardView: View {
         .padding(40)
     }
 
-    private func branchSection(_ branch: String, items: [MonitoredService]) -> some View {
-        let collapsed = collapsedBranches.contains(branch)
+    private func groupSection(_ group: ServiceGroup, items: [MonitoredService]) -> some View {
+        let collapsed = collapsedGroups.contains(group)
+        let scope = group.isBranch ? "分支" : "目录"
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Button {
                     if collapsed {
-                        collapsedBranches.remove(branch)
+                        collapsedGroups.remove(group)
                     } else {
-                        collapsedBranches.insert(branch)
+                        collapsedGroups.insert(group)
                     }
                 } label: {
                     HStack(spacing: 10) {
                         Image(systemName: collapsed ? "chevron.right" : "chevron.down")
                             .font(.caption.weight(.bold))
-                        Image(systemName: "point.3.connected.trianglepath.dotted")
-                        Text(branch)
+                        Image(systemName: group.isBranch ? "point.3.connected.trianglepath.dotted" : "folder")
+                        Text(group.title)
                             .font(.system(.title3, design: .rounded, weight: .semibold))
                             .foregroundStyle(Palette.ink)
                         Text("\(items.count)")
@@ -301,10 +303,10 @@ struct DashboardView: View {
                     .foregroundStyle(Palette.indigo)
                 }
                 .buttonStyle(.plain)
-                .help(collapsed ? "展开 \(branch)" : "折叠 \(branch)")
+                .help("\(collapsed ? "展开" : "折叠")\(scope) \(group.title)\(group.isBranch ? "" : "；此目录当前未检出分支")")
                 Spacer()
-                ActionIconButton(title: "关闭 \(branch) 分支的 \(items.count) 个服务", symbol: "power", tint: .red) {
-                    pendingStop = .branch(branch, items)
+                ActionIconButton(title: "关闭\(scope) \(group.title) 的 \(items.count) 个服务", symbol: "power", tint: .red) {
+                    pendingStop = .group(group, items)
                 }
                     .disabled(store.isStopping)
             }
@@ -392,7 +394,7 @@ struct DashboardView: View {
 
     private var footer: some View {
         HStack {
-            Label("\(store.visibleServices.count) 个服务 · \(store.branches.count) 个分支", systemImage: "circle.fill")
+            Label("\(store.visibleServices.count) 个服务 · \(store.groups.count) 组", systemImage: "circle.fill")
                 .font(.caption)
                 .foregroundStyle(Palette.teal)
             Spacer()
@@ -435,12 +437,13 @@ struct MenuPanelView: View {
                 Text("\(store.visibleServices.count) 个服务")
                     .foregroundStyle(.secondary)
             }
-            ForEach(store.branches.prefix(6), id: \.self) { branch in
+            ForEach(store.groups.prefix(6), id: \.self) { group in
                 HStack {
-                    Circle().fill(Palette.teal).frame(width: 7, height: 7)
-                    Text(branch).lineLimit(1)
+                    Image(systemName: group.isBranch ? "point.3.connected.trianglepath.dotted" : "folder")
+                        .foregroundStyle(Palette.indigo)
+                    Text(group.title).lineLimit(1)
                     Spacer()
-                    Text("\(store.services(in: branch, matching: "").count)")
+                    Text("\(store.services(in: group, matching: "").count)")
                         .foregroundStyle(.secondary)
                 }
                 .font(.caption)
