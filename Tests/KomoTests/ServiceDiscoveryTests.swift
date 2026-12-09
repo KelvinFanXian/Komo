@@ -45,6 +45,41 @@ final class ServiceDiscoveryTests: XCTestCase {
         XCTAssertTrue(original.matchesForStop(original))
     }
 
+    func testDiscoversOnlyOwnJavaProcessesAndParsesJarIdentity() {
+        let processList = """
+        43065   501 /Library/Java/bin/java
+        66757   501 /Library/Java/bin/java
+        70000   502 /Library/Java/bin/java
+        80000   501 /usr/local/bin/node
+        """
+        XCTAssertEqual(JavaProcessParser.processIDs(processList, userID: 501), [43065, 66757])
+        let details = "Mon Nov 30 08:44:11 2026     /Library/Java/bin/java -jar /tmp/server.jar --server.port=48092\n"
+        let identity = JavaProcessParser.identity(details)
+        XCTAssertEqual(identity?.startedAt, "Mon Nov 30 08:44:11 2026")
+        XCTAssertEqual(identity?.jarPath, "/tmp/server.jar")
+        XCTAssertNil(JavaProcessParser.identity("Mon Nov 30 08:44:11 2026     java -version"))
+    }
+
+    func testNonListeningJavaStopRequiresSameLaunchIdentityAndState() {
+        let identity = JavaProcessIdentity(startedAt: "Mon Nov 30 08:44:11 2026",
+                                           launchCommand: "java -jar /tmp/server.jar",
+                                           jarPath: "/tmp/server.jar")
+        let original = MonitoredService(pid: 42, command: "java", userID: 501,
+                                        worktree: "/project/api", branch: "main",
+                                        ports: [], addresses: [], javaIdentity: identity)
+        var reused = original
+        reused.javaIdentity = JavaProcessIdentity(startedAt: "Wed Dec 9 14:01:37 2026",
+                                                 launchCommand: identity.launchCommand,
+                                                 jarPath: identity.jarPath)
+        let nowListening = MonitoredService(pid: 42, command: "java", userID: 501,
+                                            worktree: "/project/api", branch: "main",
+                                            ports: [48092], addresses: ["127.0.0.1:48092"],
+                                            javaIdentity: identity)
+        XCTAssertTrue(original.matchesForStop(original))
+        XCTAssertFalse(original.matchesForStop(reused))
+        XCTAssertFalse(original.matchesForStop(nowListening))
+    }
+
     func testDetachedWorktreesRemainSeparateDirectoryGroups() {
         let admin = MonitoredService(pid: 42, command: "node", userID: 501,
                                      worktree: "/project/smt-fix-admin-ui", branch: "",
@@ -79,6 +114,26 @@ final class ServiceDiscoveryTests: XCTestCase {
         let service = try XCTUnwrap(services.first { $0.ports.contains(port) })
         if let expectedBranch { XCTAssertEqual(service.branch, expectedBranch) }
         print("LIVE SERVICE \(port): \(service.worktree) # \(service.branch)")
+    }
+
+    func testFindsExpectedNonListeningJavaWhenRequested() throws {
+        guard let value = ProcessInfo.processInfo.environment["KOMO_EXPECT_UNLISTENING_PID"],
+              let pid = Int32(value) else { return }
+        let services = try ServiceScanner.scan(rootFilter: nil)
+        let service = try XCTUnwrap(services.first { $0.pid == pid })
+        XCTAssertEqual(service.runtime, .java)
+        XCTAssertFalse(service.isListening)
+        XCTAssertNotNil(service.javaIdentity)
+    }
+
+    func testStopsTemporaryNonListeningJavaWhenRequested() throws {
+        guard let value = ProcessInfo.processInfo.environment["KOMO_STOP_UNLISTENING_PID"],
+              let pid = Int32(value) else { return }
+        let projectRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().path
+        let service = try XCTUnwrap(ServiceScanner.scan(rootFilter: projectRoot).first { $0.pid == pid })
+        XCTAssertFalse(service.isListening)
+        try ServiceController.stop(service)
+        XCTAssertFalse(try ServiceScanner.scan(rootFilter: projectRoot).contains { $0.pid == pid })
     }
 
     func testInfrastructurePortIsExcludedWhenRequested() throws {

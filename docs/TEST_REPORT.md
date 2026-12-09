@@ -4,6 +4,11 @@
 
 ## 已执行
 
+- 2026-12-09：现场核对两个 Java 进程指向同一工作目录、同一 JAR 和 48092 端口配置。PID 43065 正在监听 48092，PID 66757 未监听；后者启动更早。旧版只扫描 `TCP LISTEN`，因此漏掉 PID 66757。
+- 新版增加未监听 Java JAR 发现及停止前启动身份复核。`swift test --disable-sandbox` 的 11 项测试通过；携带真实 PID 66757 与端口 48092 的现场扫描测试通过。另以临时 Java JAR 进程验证单项停止和退出，共 12 项测试；没有对两个业务进程发送停止信号。
+- `./Scripts/build-app.sh` 的 Release 构建与签名校验通过。更新 `/Applications/Komo.app` 后重新启动，安装版与构建产物主程序 SHA-256 一致。
+- 之后复查时 PID 66757 已自行退出，PID 43065 仍监听 48092；因此安装版此刻只会显示仍存活的进程。未手动停止旧进程。
+
 - `swift test --disable-sandbox`：7 项通过，含 lsof 多端口解析、进程身份变化拒绝、默认范围与真实端口扫描。
 - 48090：识别 `ym2fog-api-dev` worktree 为 `dev_yunbiao`。
 - 5180：识别 `ym2fog-admin-ui-history` worktree 为 `feature/yunbiao-history`；与静态启动配置的条目不同。

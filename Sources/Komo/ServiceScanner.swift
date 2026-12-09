@@ -74,6 +74,39 @@ enum LsofParser {
     }
 }
 
+enum JavaProcessParser {
+    static func processIDs(_ output: String, userID: UInt32) -> [Int32] {
+        output.split(whereSeparator: \.isNewline).compactMap { line in
+            let fields = line.split(maxSplits: 2, whereSeparator: \.isWhitespace)
+            guard fields.count == 3,
+                  let pid = Int32(fields[0]),
+                  UInt32(fields[1]) == userID,
+                  ["java", "javaw"].contains(URL(fileURLWithPath: String(fields[2])).lastPathComponent.lowercased())
+            else { return nil }
+            return pid
+        }
+    }
+
+    static func identity(_ output: String) -> JavaProcessIdentity? {
+        // macOS ps 的 lstart 固定为 24 个字符；余下的是完整启动命令。
+        guard output.count > 24 else { return nil }
+        let startedAt = String(output.prefix(24)).trimmingCharacters(in: .whitespaces)
+        let command = String(output.dropFirst(24)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !startedAt.isEmpty,
+              let range = command.range(of: " -jar ") else { return nil }
+        let value = command[range.upperBound...].trimmingCharacters(in: .whitespaces)
+        let jarPath: String
+        if let quote = value.first, quote == "\"" || quote == "'" {
+            guard let end = value.dropFirst().firstIndex(of: quote) else { return nil }
+            jarPath = String(value[value.index(after: value.startIndex)..<end])
+        } else {
+            jarPath = String(value.prefix(while: { !$0.isWhitespace }))
+        }
+        guard !jarPath.isEmpty else { return nil }
+        return JavaProcessIdentity(startedAt: startedAt, launchCommand: command, jarPath: jarPath)
+    }
+}
+
 enum ServiceScanner {
     static func scan(rootFilter: String?) throws -> [MonitoredService] {
         guard let output = CommandOutput.read("/usr/sbin/lsof", ["-nP", "-Fpcun", "-iTCP", "-sTCP:LISTEN"]) else {
@@ -83,8 +116,18 @@ enum ServiceScanner {
         let filter = rootFilter.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
         let home = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().path
         var services: [MonitoredService] = []
+        let listeners = LsofParser.parse(output).filter { $0.userID == ownUserID }
+        let listeningIDs = Set(listeners.map(\.pid))
+        var javaIdentities: [Int32: JavaProcessIdentity] = [:]
+        if let processList = CommandOutput.read("/bin/ps", ["-U", String(ownUserID), "-o", "pid=,uid=,comm=", "-ww"]) {
+            for pid in JavaProcessParser.processIDs(processList, userID: ownUserID) {
+                guard let details = CommandOutput.read("/bin/ps", ["-p", String(pid), "-o", "lstart=", "-o", "command=", "-ww"]),
+                      let identity = JavaProcessParser.identity(details) else { continue }
+                javaIdentities[pid] = identity
+            }
+        }
 
-        for process in LsofParser.parse(output) where process.userID == ownUserID {
+        for process in listeners {
             guard let worktree = gitWorktree(for: process.pid),
                   ServiceScope.includes(worktree: worktree, selectedRoot: filter, home: home),
                   let branch = CommandOutput.read("/usr/bin/git", ["-C", worktree, "branch", "--show-current"])?
@@ -96,7 +139,19 @@ enum ServiceScanner {
                 worktree: worktree,
                 branch: branch,
                 ports: process.ports,
-                addresses: process.addresses
+                addresses: process.addresses,
+                javaIdentity: javaIdentities[process.pid]
+            ))
+        }
+        for (pid, identity) in javaIdentities where !listeningIDs.contains(pid) {
+            guard let worktree = gitWorktree(for: pid),
+                  ServiceScope.includes(worktree: worktree, selectedRoot: filter, home: home),
+                  let branch = CommandOutput.read("/usr/bin/git", ["-C", worktree, "branch", "--show-current"])?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) else { continue }
+            services.append(MonitoredService(
+                pid: pid, command: "java", userID: ownUserID,
+                worktree: worktree, branch: branch, ports: [], addresses: [],
+                javaIdentity: identity
             ))
         }
         return services.sorted {

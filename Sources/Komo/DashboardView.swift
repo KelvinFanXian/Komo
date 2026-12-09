@@ -5,6 +5,7 @@ private enum Palette {
     static let ink = Color(red: 0.12, green: 0.13, blue: 0.27)
     static let indigo = Color(red: 0.31, green: 0.25, blue: 0.55)
     static let teal = Color(red: 0.05, green: 0.58, blue: 0.61)
+    static let amber = Color(red: 0.75, green: 0.43, blue: 0.10)
     static let paper = Color(red: 0.985, green: 0.977, blue: 0.957)
 }
 
@@ -137,9 +138,10 @@ struct DashboardView: View {
         var detail: String {
             switch self {
             case .service(let service):
-                return "\(service.repositoryName) · PID \(service.pid) · 端口 \(service.ports.map(String.init).joined(separator: ", "))。操作前会重新核对进程身份。"
+                let status = service.isListening ? "端口 \(service.ports.map(String.init).joined(separator: ", "))" : "未监听端口"
+                return "\(service.repositoryName) · PID \(service.pid) · \(status)。操作前会重新核对进程身份。"
             case .group(let group, let services):
-                let names = services.map { "\($0.repositoryName):\($0.ports.map(String.init).joined(separator: ","))" }
+                let names = services.map { "\($0.repositoryName) · PID \($0.pid)\($0.isListening ? ":\($0.ports.map(String.init).joined(separator: ","))" : "（未监听）")" }
                 let scope = group.isBranch ? "分支" : "目录"
                 return "\(scope) \(group.title) 的 \(services.count) 个服务：\(names.joined(separator: "、"))。将逐个核对进程身份后停止。"
             }
@@ -319,9 +321,14 @@ struct DashboardView: View {
     }
 
     private func serviceCard(_ service: MonitoredService) -> some View {
-        HStack(alignment: .center, spacing: 18) {
+        let statusColor = service.isListening ? Palette.teal : Palette.amber
+        let hasListeningPeer = !service.isListening && store.services.contains {
+            $0.pid != service.pid && $0.isListening && $0.worktree == service.worktree &&
+            $0.javaIdentity?.jarPath == service.javaIdentity?.jarPath && service.javaIdentity != nil
+        }
+        return HStack(alignment: .center, spacing: 18) {
             RoundedRectangle(cornerRadius: 6)
-                .fill(Palette.teal)
+                .fill(statusColor)
                 .frame(width: 6, height: 56)
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 10) {
@@ -329,10 +336,17 @@ struct DashboardView: View {
                         .font(.headline)
                         .foregroundStyle(Palette.ink)
                     Circle()
-                        .fill(Palette.teal)
+                        .fill(statusColor)
                         .frame(width: 7, height: 7)
-                        .help("监听中")
-                        .accessibilityLabel("监听中")
+                        .help(service.isListening ? "监听中" : "未监听端口")
+                        .accessibilityLabel(service.isListening ? "监听中" : "未监听端口")
+                    if hasListeningPeer {
+                        Image(systemName: "square.on.square")
+                            .font(.caption)
+                            .foregroundStyle(Palette.amber)
+                            .help("同一目录和 JAR 还有一个正在监听的 Java 进程；请核对后手动停止")
+                            .accessibilityLabel("疑似重复进程")
+                    }
                 }
                 HStack(spacing: 6) {
                     Text(service.worktree)
@@ -356,7 +370,7 @@ struct DashboardView: View {
                 }
                 HStack(spacing: 7) {
                     RuntimeLogo(runtime: service.runtime, command: service.command)
-                    Text("PID \(service.pid) · \(service.addresses.joined(separator: ", "))")
+                    Text(service.isListening ? "PID \(service.pid) · \(service.addresses.joined(separator: ", "))" : "PID \(service.pid) · 未监听端口")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
@@ -378,7 +392,7 @@ struct DashboardView: View {
                     NSWorkspace.shared.open(url)
                 }
             }
-            ActionIconButton(title: "停止 \(service.repositoryName)", symbol: "stop.fill", tint: .red) {
+            ActionIconButton(title: "停止 \(service.repositoryName) · PID \(service.pid)", symbol: "stop.fill", tint: .red) {
                 pendingStop = .service(service)
             }
                 .disabled(store.isStopping)
