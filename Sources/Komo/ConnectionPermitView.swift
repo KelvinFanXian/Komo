@@ -299,6 +299,7 @@ struct ConnectionPermitView: View {
         let current = grants.filter { $0.isCurrent(for: connection, at: now) }
         let enabled = current.filter { connection.isEnabled($0.capability) }
         let capabilities = Set(enabled.map(\.capability)).sorted(by: capabilityOrder)
+        let subtitle = connectionSubtitle(connection)
         let status: ConnectionVisualStatus
         if let pause = registry.pauseScope(for: connection) { status = .paused(pause) }
         else if !hasCredential { status = .missingCredential }
@@ -315,10 +316,12 @@ struct ConnectionPermitView: View {
                     HStack(spacing: 7) {
                         accountLine(connection)
                             .layoutPriority(1)
-                        Text("·").foregroundStyle(.tertiary).accessibilityHidden(true)
-                        Text(connectionSubtitle(connection))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        if !subtitle.isEmpty {
+                            Text("·").foregroundStyle(.tertiary).accessibilityHidden(true)
+                            Text(subtitle)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
                     .font(.caption.monospaced())
                 }
@@ -353,7 +356,7 @@ struct ConnectionPermitView: View {
 
     private func connectionSubtitle(_ connection: PermitConnection) -> String {
         let name = connection.importedAuthorization == nil ? "" : connection.alias
-        return [name, connection.target.kind.label, connection.target.environment]
+        return [name, connection.target.environment]
             .filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
