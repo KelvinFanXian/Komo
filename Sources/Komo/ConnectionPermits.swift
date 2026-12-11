@@ -221,6 +221,28 @@ struct PermitRegistry: Codable {
     var connections: [PermitConnection] = []
     var grants: [PermitGrant] = []
     private var pauseSettings: PermitPauseSettings?
+    private var manuallyOrderedGroups: Set<PermitGroup>?
+
+    func orderedConnections(in group: PermitGroup) -> [PermitConnection] {
+        let matching = connections.filter { $0.group == group }
+        if manuallyOrderedGroups?.contains(group) == true { return matching }
+        return matching.sorted { $0.alias.localizedStandardCompare($1.alias) == .orderedAscending }
+    }
+
+    mutating func moveConnection(_ id: UUID, to targetID: UUID) -> Bool {
+        guard id != targetID, let group = connections.first(where: { $0.id == id })?.group else { return false }
+        var ordered = orderedConnections(in: group)
+        guard let source = ordered.firstIndex(where: { $0.id == id }),
+              let target = ordered.firstIndex(where: { $0.id == targetID }) else { return false }
+        let moving = ordered.remove(at: source)
+        ordered.insert(moving, at: target)
+        let groupIndices = connections.indices.filter { connections[$0].group == group }
+        for (index, connection) in zip(groupIndices, ordered) {
+            connections[index] = connection
+        }
+        manuallyOrderedGroups = (manuallyOrderedGroups ?? []).union([group])
+        return true
+    }
 
     var allPaused: Bool { pauseSettings?.all ?? false }
 

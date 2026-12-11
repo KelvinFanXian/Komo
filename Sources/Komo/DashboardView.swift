@@ -57,6 +57,7 @@ struct ActionIconButton: View {
     let title: String
     let symbol: String
     var tint: Color = Palette.indigo
+    var tip: String?
     let action: () -> Void
 
     var body: some View {
@@ -69,7 +70,7 @@ struct ActionIconButton: View {
         .buttonStyle(.bordered)
         .controlSize(.small)
         .tint(tint)
-        .help(title)
+        .hoverTip(tip ?? title)
         .accessibilityLabel(title)
     }
 }
@@ -248,7 +249,7 @@ struct DashboardView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("清除搜索")
-                        .help("清除搜索")
+                        .hoverTip("清除搜索")
                         .padding(.trailing, 6)
                     }
                 }
@@ -369,7 +370,7 @@ struct DashboardView: View {
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
                     .fixedSize()
-                    .help("复制完整目录")
+                    .hoverTip("复制完整目录")
                     .accessibilityLabel("复制 \(service.repositoryName) 目录")
                 }
                 HStack(spacing: 7) {

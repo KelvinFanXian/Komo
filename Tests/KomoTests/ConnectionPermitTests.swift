@@ -335,6 +335,37 @@ final class ConnectionPermitTests: XCTestCase {
         XCTAssertEqual(updated.decision(for: request, at: now) { _ in true }, .allowed)
     }
 
+    func testCardOrderPersistsAndOnlyMovesConnectionsWithinItsGroup() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = PermitFile(directory: directory)
+        let (fixtureRegistry, existing) = fixture(operation: .read)
+        let databaseA = PermitConnection(alias: "db-a", target: existing.target)
+        let databaseB = PermitConnection(alias: "db-b", target: existing.target)
+        let apiA = PermitConnection(alias: "api-a", target: ConnectionTarget(
+            kind: .api, address: "https://example.invalid", resource: "sample", account: "example"))
+        let apiB = PermitConnection(alias: "api-b", target: apiA.target)
+        var registry = fixtureRegistry
+        registry.connections = [apiB, existing, databaseB, apiA, databaseA]
+
+        XCTAssertEqual(registry.orderedConnections(in: .database).map(\.id),
+                       [databaseA.id, databaseB.id, existing.id])
+        XCTAssertFalse(registry.moveConnection(databaseA.id, to: apiA.id))
+        XCTAssertTrue(registry.moveConnection(databaseA.id, to: existing.id))
+        XCTAssertTrue(registry.moveConnection(existing.id, to: databaseB.id))
+        let databaseNew = PermitConnection(alias: "db-0", target: existing.target)
+        let apiNew = PermitConnection(alias: "api-0", target: apiA.target)
+        registry.connections += [databaseNew, apiNew]
+        _ = try file.save(registry)
+
+        let updated = try file.load()
+        XCTAssertEqual(updated.orderedConnections(in: .database).map(\.id),
+                       [existing.id, databaseB.id, databaseA.id, databaseNew.id])
+        XCTAssertEqual(updated.orderedConnections(in: .api).map(\.id), [apiNew.id, apiA.id, apiB.id])
+        let grant = try XCTUnwrap(updated.grants.first)
+        XCTAssertEqual(updated.decision(for: grant.request(for: existing.alias), at: now) { _ in true }, .allowed)
+    }
+
     private func fixture(operation: PermitOperation, route: String = "", batch: String = "")
         -> (PermitRegistry, PermitConnection) {
         let connection = PermitConnection(alias: "example",

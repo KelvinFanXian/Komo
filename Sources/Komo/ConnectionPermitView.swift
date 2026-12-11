@@ -1,5 +1,7 @@
 import AppKit
+import CoreTransferable
 import SwiftUI
+import UniformTypeIdentifiers
 
 private enum ConnectionVisualStatus {
     case active, paused(PermitPauseScope), missingCredential, ungranted
@@ -113,6 +115,31 @@ private struct PostgreSQLElephant: Shape {
     }
 }
 
+private struct ConnectionCardDrag: Codable, Equatable, Transferable {
+    let connectionID: UUID
+    let sessionID: UUID
+
+    private static let contentType = UTType(exportedAs: "com.kelvin.kmonitor.connection-card-order",
+                                            conformingTo: .data)
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(importedContentType: contentType) { data in
+            try JSONDecoder().decode(Self.self, from: data)
+        }
+    }
+
+    func makeProvider() -> NSItemProvider {
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(forTypeIdentifier: Self.contentType.identifier,
+                                            visibility: .ownProcess) { completion in
+            do { completion(try JSONEncoder().encode(self), nil) }
+            catch { completion(nil, error) }
+            return nil
+        }
+        return provider
+    }
+}
+
 struct ConnectionPermitView: View {
     @State private var registry = PermitRegistry()
     @State private var search = ""
@@ -123,6 +150,8 @@ struct ConnectionPermitView: View {
     @State private var pendingRevoke: RevokeRequest?
     @State private var errorMessage: String?
     @State private var canEdit = false
+    @State private var cardDrag: ConnectionCardDrag?
+    @State private var dropTarget: UUID?
 
     private let file = PermitFile.local
 
@@ -221,11 +250,11 @@ struct ConnectionPermitView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-            let visible = registry.connections.filter { connection in
+            let visible = PermitGroup.allCases.flatMap { registry.orderedConnections(in: $0) }.filter { connection in
                 query.isEmpty || [connection.alias, connection.displayTitle, connection.target.resource,
                                   connection.target.kind.label, connection.group.title]
                     .contains { $0.localizedCaseInsensitiveContains(query) }
-            }.sorted { $0.alias.localizedStandardCompare($1.alias) == .orderedAscending }
+            }
 
             if visible.isEmpty {
                 ContentUnavailableView.search(text: query)
@@ -287,13 +316,74 @@ struct ConnectionPermitView: View {
             }
             if !collapsed {
                 ForEach(connections) { connection in
-                    connectionCard(connection, now: now)
+                    reorderableCard(connection, now: now, canDrag: connections.count > 1)
                 }
             }
         }
     }
 
-    private func connectionCard(_ connection: PermitConnection, now: Date) -> some View {
+    private func reorderableCard(_ connection: PermitConnection, now: Date, canDrag: Bool) -> some View {
+        let edge = dropTarget == connection.id ? insertionEdge(for: connection) : nil
+        return connectionCard(connection, now: now, canDrag: canDrag)
+            .overlay(alignment: edge == .top ? .top : .bottom) {
+                if let edge {
+                    Capsule()
+                        .fill(Palette.indigo)
+                        .frame(height: 3)
+                        .padding(.horizontal, 3)
+                        .offset(y: edge == .top ? -6 : 6)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .dropDestination(for: ConnectionCardDrag.self) { items, _ in
+                guard items.count == 1, let item = items.first, item == cardDrag else { return false }
+                defer {
+                    cardDrag = nil
+                    dropTarget = nil
+                }
+                var updated = registry
+                return updated.moveConnection(item.connectionID, to: connection.id) && persist(updated)
+            } isTargeted: { isTargeted in
+                if isTargeted, insertionEdge(for: connection) != nil {
+                    dropTarget = connection.id
+                } else if dropTarget == connection.id {
+                    dropTarget = nil
+                }
+            }
+    }
+
+    private func insertionEdge(for connection: PermitConnection) -> VerticalEdge? {
+        let ordered = registry.orderedConnections(in: connection.group)
+        guard let id = cardDrag?.connectionID, id != connection.id,
+              let source = ordered.firstIndex(where: { $0.id == id }),
+              let target = ordered.firstIndex(where: { $0.id == connection.id }) else { return nil }
+        return source < target ? .bottom : .top
+    }
+
+    private func dragHandle(for connection: PermitConnection) -> some View {
+        Image(systemName: "line.3.horizontal")
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .frame(width: 22, height: 24)
+            .contentShape(Rectangle())
+            .onDrag {
+                let drag = ConnectionCardDrag(connectionID: connection.id, sessionID: UUID())
+                cardDrag = drag
+                dropTarget = nil
+                return drag.makeProvider()
+            } preview: {
+                Text(cardHeading(connection))
+                    .font(.callout.weight(.semibold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(.white, in: RoundedRectangle(cornerRadius: 8))
+            }
+            .hoverTip("拖动调整组内顺序")
+            .accessibilityLabel("\(cardHeading(connection)) 排序手柄")
+    }
+
+    private func connectionCard(_ connection: PermitConnection, now: Date, canDrag: Bool) -> some View {
         let expanded = expandedConnections.contains(connection.id)
         let hasCredential = connection.credentialID.map(PermitKeychain.exists) ?? false
         let grants = registry.grants.filter { $0.connectionID == connection.id }.sorted { $0.grantedAt > $1.grantedAt }
@@ -314,10 +404,18 @@ struct ConnectionPermitView: View {
                         else { expandedConnections.insert(connection.id) }
                     } label: {
                         HStack(spacing: 6) {
-                            Text(connection.displayTitle)
-                                .font(.headline)
-                                .foregroundStyle(Palette.ink)
-                                .lineLimit(1)
+                            HStack(spacing: 0) {
+                                Text(connection.displayTitle)
+                                    .font(.headline)
+                                    .foregroundStyle(Palette.ink)
+                                    .layoutPriority(1)
+                                if connection.displayTitle != connection.alias {
+                                    Text("（\(connection.alias)）")
+                                        .font(.subheadline.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .lineLimit(1)
                             Image(systemName: expanded ? "chevron.up" : "chevron.down")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.tertiary)
@@ -326,12 +424,14 @@ struct ConnectionPermitView: View {
                     }
                     .buttonStyle(.plain)
                     .help(expanded ? "收起连接详情" : "展开连接详情")
-                    .accessibilityLabel(connection.displayTitle)
+                    .accessibilityLabel(cardHeading(connection))
                     .accessibilityValue(expanded ? "已展开" : "已收起")
-                    connectionMetadata(connection)
+                    primaryMetadata(connection)
+                        .font(.caption.monospaced())
                 }
                 Spacer(minLength: 4)
                 cardActions(connection, hasCredential: hasCredential)
+                if canDrag { dragHandle(for: connection) }
             }
 
             if !capabilities.isEmpty {
@@ -359,26 +459,9 @@ struct ConnectionPermitView: View {
         }
     }
 
-    private func connectionMetadata(_ connection: PermitConnection) -> some View {
-        let context = connection.displayTitle == connection.alias ? "" : connection.alias
-        return ViewThatFits(in: .horizontal) {
-            HStack(spacing: 7) {
-                primaryMetadata(connection)
-                if !context.isEmpty {
-                    Text("·").foregroundStyle(.tertiary).accessibilityHidden(true)
-                    Text(context).foregroundStyle(.secondary).lineLimit(1)
-                }
-            }
-            .fixedSize(horizontal: true, vertical: false)
-
-            VStack(alignment: .leading, spacing: 3) {
-                primaryMetadata(connection)
-                if !context.isEmpty {
-                    Text(context).foregroundStyle(.secondary).lineLimit(1)
-                }
-            }
-        }
-        .font(.caption.monospaced())
+    private func cardHeading(_ connection: PermitConnection) -> String {
+        let description = connection.displayTitle
+        return description == connection.alias ? connection.alias : "\(description)（\(connection.alias)）"
     }
 
     private func primaryMetadata(_ connection: PermitConnection) -> some View {
@@ -425,11 +508,11 @@ struct ConnectionPermitView: View {
                              tint: hasCredential ? Palette.indigo : Palette.amber) {
                 editor = .connection(connection)
             }
-            ActionIconButton(title: "授权", symbol: "checkmark.shield") {
+            ActionIconButton(title: "授权", symbol: "checkmark.shield",
+                             tip: connection.target.isComplete ? nil : "补全连接资料后可授权") {
                 editor = .grant(GrantEdit(connection: connection))
             }
             .disabled(!connection.target.isComplete)
-            .help(connection.target.isComplete ? "授权" : "补全连接资料后可授权")
             ActionIconButton(title: connection.paused ? "取消连接暂停" : "暂停连接",
                              symbol: connection.paused ? "play.fill" : "pause.fill") {
                 updateRegistry { registry in
@@ -503,7 +586,7 @@ struct ConnectionPermitView: View {
             }
         }
         .buttonStyle(.plain)
-        .help("\(capability.label) · \(status.label)")
+        .hoverTip("\(capability.label) · \(status.label)")
         .accessibilityLabel(capability.label)
         .accessibilityValue(status.label)
         .accessibilityHint(selected ? "收起授权详情" : "展开授权详情")
@@ -773,7 +856,7 @@ private struct ConnectionPermitEditor: View {
         Form {
             Section("连接") {
                 let defaultName = original.importedAuthorization?.title ?? original.alias
-                TextField("显示名称", text: Binding(
+                TextField("连接描述", text: Binding(
                     get: { draft.displayName ?? "" },
                     set: { draft.displayName = $0 }
                 ), prompt: Text(defaultName.isEmpty ? "例如：测试库" : defaultName))
