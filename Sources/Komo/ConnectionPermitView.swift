@@ -12,14 +12,21 @@ struct ConnectionPermitView: View {
 
     private let file = PermitFile.local
 
+    private struct GrantEdit {
+        let connection: PermitConnection
+        let capability: PermitCapability?
+        var original: PermitGrant?
+        var enableOnSave = false
+    }
+
     private enum Editor: Identifiable {
         case connection(PermitConnection)
-        case grant(PermitConnection)
+        case grant(GrantEdit)
 
         var id: String {
             switch self {
             case .connection(let connection): "connection-\(connection.id)"
-            case .grant(let connection): "grant-\(connection.id)"
+            case .grant(let edit): "grant-\(edit.original?.id ?? edit.connection.id)"
             }
         }
     }
@@ -41,9 +48,10 @@ struct ConnectionPermitView: View {
             switch item {
             case .connection(let connection):
                 ConnectionPermitEditor(connection: connection, errorMessage: $errorMessage, onSave: saveConnection)
-            case .grant(let connection):
-                ConnectionGrantEditor(connection: connection, errorMessage: $errorMessage) { grant in
-                    if updateRegistry({ $0.grants.append(grant) }) { editor = nil }
+            case .grant(let edit):
+                ConnectionGrantEditor(connection: edit.connection, capability: edit.capability,
+                                      original: edit.original, errorMessage: $errorMessage) { grant in
+                    saveGrant(grant, edit: edit)
                 }
             }
         }
@@ -176,7 +184,8 @@ struct ConnectionPermitView: View {
         let grants = registry.grants.filter { $0.connectionID == connection.id }.sorted { $0.grantedAt > $1.grantedAt }
         let current = grants.filter { $0.isCurrent(for: connection, at: now) }
         let pause = registry.pauseScope(for: connection)
-        let status = cardStatus(pause: pause, hasCredential: hasCredential, hasGrants: !current.isEmpty)
+        let enabled = current.filter { connection.isEnabled($0.capability) }
+        let status = cardStatus(pause: pause, hasCredential: hasCredential, hasGrants: !enabled.isEmpty)
         return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 15) {
                 RoundedRectangle(cornerRadius: 6)
@@ -204,11 +213,13 @@ struct ConnectionPermitView: View {
                     .font(.caption.weight(.medium))
                 }
                 Spacer(minLength: 4)
-                cardActions(connection, grants: current, expanded: expanded)
+                cardActions(connection, grants: current, hasCredential: hasCredential, expanded: expanded)
             }
+            permissionOverview(connection, grants: current, hasCredential: hasCredential, pause: pause)
             if expanded {
                 Divider()
-                connectionDetail(connection, grants: grants, now: now, hasCredential: hasCredential, pause: pause)
+                let history = grants.filter { !$0.isCurrent(for: connection, at: now) }
+                connectionDetail(connection, history: history, now: now, hasCredential: hasCredential)
             }
         }
         .padding(.horizontal, 17)
@@ -238,33 +249,21 @@ struct ConnectionPermitView: View {
         }
     }
 
-    private func cardActions(_ connection: PermitConnection, grants: [PermitGrant], expanded: Bool) -> some View {
+    private func cardActions(_ connection: PermitConnection, grants: [PermitGrant], hasCredential: Bool,
+                             expanded: Bool) -> some View {
         HStack(spacing: 8) {
-            if connection.target.isComplete {
-                Button("授权", systemImage: "plus.circle") { editor = .grant(connection) }
-            } else {
-                Button("补全资料", systemImage: "pencil") { editor = .connection(connection) }
+            if !connection.target.isComplete {
+                Button("补全连接资料", systemImage: "pencil") { editor = .connection(connection) }
+            } else if !hasCredential {
+                Button("登记凭据", systemImage: "key") { editor = .connection(connection) }
             }
-            Menu {
-                ForEach(grants) { grant in
-                    Button("\(grantLabel(grant)) · \(grant.purpose)", role: .destructive) {
-                        pendingRevoke = RevokeRequest(connection: connection, grants: [grant])
-                    }
+            if grants.count > 1 {
+                Button("收回全部", role: .destructive) {
+                    pendingRevoke = RevokeRequest(connection: connection, grants: grants)
                 }
-                if grants.count > 1 {
-                    Divider()
-                    Button("收回全部 \(grants.count) 项授权", role: .destructive) {
-                        pendingRevoke = RevokeRequest(connection: connection, grants: grants)
-                    }
-                }
-            } label: {
-                Label("收回", systemImage: "minus.circle")
             }
-            .disabled(grants.isEmpty)
-            .help(grants.isEmpty ? "当前没有可收回的授权" : "收回单项或全部授权")
-            ActionIconButton(title: connection.paused ? "取消连接暂停" : "暂停此连接",
-                             symbol: connection.paused ? "play.fill" : "pause.fill",
-                             tint: connection.paused ? Palette.indigo : Palette.amber) {
+            Button(connection.paused ? "取消连接暂停" : "暂停连接",
+                   systemImage: connection.paused ? "play.fill" : "pause.fill") {
                 updateRegistry { registry in
                     if let index = registry.connections.firstIndex(where: { $0.id == connection.id }) {
                         registry.connections[index].paused.toggle()
@@ -279,8 +278,122 @@ struct ConnectionPermitView: View {
         .controlSize(.small)
     }
 
-    private func connectionDetail(_ connection: PermitConnection, grants: [PermitGrant], now: Date,
-                                  hasCredential: Bool, pause: PermitPauseScope?) -> some View {
+    private func permissionOverview(_ connection: PermitConnection, grants: [PermitGrant], hasCredential: Bool,
+                                    pause: PermitPauseScope?) -> some View {
+        let capabilities = capabilities(for: connection)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("执行权限").font(.subheadline.weight(.semibold)).foregroundStyle(Palette.ink)
+                Spacer()
+                if connection.group == .api {
+                    Button("新增接口权限", systemImage: "plus") {
+                        editor = .grant(GrantEdit(connection: connection, capability: nil, enableOnSave: true))
+                    }
+                    .disabled(!connection.target.isComplete)
+                }
+            }
+            if capabilities.isEmpty {
+                Text("尚无接口权限").font(.callout).foregroundStyle(.secondary)
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(capabilities) { capability in
+                        if capability != capabilities.first { Divider() }
+                        capabilityRow(capability, connection: connection,
+                                      grants: grants.filter { $0.capability == capability },
+                                      hasCredential: hasCredential, pause: pause)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .background(Palette.paper, in: RoundedRectangle(cornerRadius: 8))
+            }
+            if let source = connection.importedAuthorization?.fields.first(where: {
+                $0.label == "权限" || $0.label == "接口权限"
+            }) {
+                Text("原清单（仅供追溯） · \(source.value)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+        }
+        .controlSize(.small)
+    }
+
+    private func capabilities(for connection: PermitConnection) -> [PermitCapability] {
+        if connection.group == .database {
+            return [PermitOperation.read, .write, .ddl].map { PermitCapability(operation: $0) }
+        }
+        return Set(registry.grants.filter {
+            $0.connectionID == connection.id && $0.targetRevision == connection.targetRevision
+        }.map(\.capability)).sorted { $0.label < $1.label }
+    }
+
+    private func capabilityRow(_ capability: PermitCapability, connection: PermitConnection,
+                               grants: [PermitGrant], hasCredential: Bool, pause: PermitPauseScope?) -> some View {
+        let checked = !grants.isEmpty && connection.isEnabled(capability)
+        let state = cardStatus(pause: pause, hasCredential: hasCredential, hasGrants: !grants.isEmpty)
+        let status = grants.isEmpty ? "未授权" : checked ? state.label : "已停用"
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 12) {
+                Toggle(capability.label, isOn: Binding(
+                    get: { checked },
+                    set: { enabled in
+                        if enabled && grants.isEmpty {
+                            editor = .grant(GrantEdit(connection: connection, capability: capability, enableOnSave: true))
+                        } else {
+                            updateRegistry { registry in
+                                if let index = registry.connections.firstIndex(where: { $0.id == connection.id }) {
+                                    registry.connections[index].setEnabled(enabled, for: capability)
+                                }
+                            }
+                        }
+                    }
+                ))
+                .toggleStyle(.checkbox)
+                .fontWeight(.medium)
+                .foregroundStyle(Palette.ink)
+                .disabled(!connection.target.isComplete)
+                .help(grants.isEmpty ? "勾选后填写授权范围" : "启用或停用此能力，保留授权记录")
+                .accessibilityLabel("\(connection.alias) \(capability.label)")
+                Text(status).foregroundStyle(checked ? state.color : Color.secondary)
+                Spacer()
+                if !grants.isEmpty {
+                    Button("新增授权") {
+                        editor = .grant(GrantEdit(connection: connection, capability: capability))
+                    }
+                }
+            }
+            ForEach(grants) { grant in
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(grant.purpose)
+                            .lineLimit(1)
+                            .help(grant.purpose)
+                        Text(grantSummary(grant)).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    Button("调整") {
+                        editor = .grant(GrantEdit(connection: connection, capability: capability, original: grant))
+                    }
+                    .accessibilityLabel("调整\(capability.label)授权 \(grant.purpose)")
+                    Button("收回", role: .destructive) {
+                        pendingRevoke = RevokeRequest(connection: connection, grants: [grant])
+                    }
+                    .accessibilityLabel("收回\(capability.label)授权 \(grant.purpose)")
+                }
+                .padding(.leading, 20)
+            }
+        }
+        .font(.callout)
+        .padding(.vertical, 6)
+    }
+
+    private func grantSummary(_ grant: PermitGrant) -> String {
+        let expiry = "有效至 \(grant.expiresAt.formatted(date: .abbreviated, time: .shortened))"
+        return grant.batch.isEmpty ? expiry : "批次 \(grant.batch) · \(expiry)"
+    }
+
+    private func connectionDetail(_ connection: PermitConnection, history: [PermitGrant],
+                                  now: Date, hasCredential: Bool) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text("连接资料").font(.subheadline.weight(.semibold))
@@ -294,12 +407,14 @@ struct ConnectionPermitView: View {
                 detailRow("账号", value: connection.target.account)
                 detailRow("钥匙串凭据", value: hasCredential ? "已登记" : "待登记")
             }
-            Text("Komo 执行许可").font(.subheadline.weight(.semibold))
-            if grants.isEmpty {
-                Text("尚无执行许可").foregroundStyle(.secondary)
-            } else {
-                ForEach(grants) { grant in
-                    grantRow(grant, for: connection, now: now, hasCredential: hasCredential, pause: pause)
+            if !history.isEmpty {
+                DisclosureGroup("已失效的授权记录") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(history) { grant in
+                            historyRow(grant, for: connection, now: now)
+                        }
+                    }
+                    .padding(.top, 6)
                 }
             }
             if let imported = connection.importedAuthorization {
@@ -331,16 +446,12 @@ struct ConnectionPermitView: View {
         grant.route.isEmpty ? grant.operation.label : "\(grant.operation.label) \(grant.route)"
     }
 
-    private func grantRow(_ grant: PermitGrant, for connection: PermitConnection,
-                          now: Date, hasCredential: Bool, pause: PermitPauseScope?) -> some View {
+    private func historyRow(_ grant: PermitGrant, for connection: PermitConnection, now: Date) -> some View {
         let status: String
-        if grant.revokedAt != nil { status = "已收回" }
+        if grant.revokedAt != nil { status = "已收回或替换" }
         else if grant.targetRevision != connection.targetRevision { status = "目标已变更" }
         else if grant.expiresAt <= now { status = "已到期" }
-        else if grant.grantedAt > now { status = "尚未生效" }
-        else if let pause { status = pauseLabel(pause) }
-        else if !hasCredential { status = "凭据待登记" }
-        else { status = "有效" }
+        else { status = "尚未生效" }
 
         return HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 4) {
@@ -354,15 +465,7 @@ struct ConnectionPermitView: View {
                 }
             }
             Spacer()
-            VStack(alignment: .trailing, spacing: 4) {
-                Text(status).foregroundStyle(.secondary)
-                if grant.isCurrent(for: connection, at: now) {
-                    Button("收回", role: .destructive) {
-                        pendingRevoke = RevokeRequest(connection: connection, grants: [grant])
-                    }
-                    .controlSize(.small)
-                }
-            }
+            Text(status).foregroundStyle(.secondary)
         }
         .padding(10)
         .background(Palette.paper, in: RoundedRectangle(cornerRadius: 8))
@@ -393,6 +496,16 @@ struct ConnectionPermitView: View {
         var updated = registry
         change(&updated)
         return persist(updated)
+    }
+
+    private func saveGrant(_ grant: PermitGrant, edit: GrantEdit) {
+        var updated = registry
+        guard updated.applyGrant(grant, replacing: edit.original?.id, at: .now,
+                                 enablingCapability: edit.enableOnSave) else {
+            errorMessage = "授权或连接已变更，请关闭后重新打开授权编辑。"
+            return
+        }
+        if persist(updated) { editor = nil }
     }
 
     private func revoke(_ request: RevokeRequest) {
@@ -519,20 +632,30 @@ private struct ConnectionPermitEditor: View {
 private struct ConnectionGrantEditor: View {
     @Environment(\.dismiss) private var dismiss
     let connection: PermitConnection
+    let isEditing: Bool
+    let capability: PermitCapability?
     @Binding var errorMessage: String?
     let onSave: (PermitGrant) -> Void
     @State private var operation: PermitOperation
-    @State private var route = ""
-    @State private var purpose = ""
-    @State private var batch = ""
-    @State private var source = "本机手动授权"
-    @State private var expiresAt = Date.now.addingTimeInterval(3600)
+    @State private var route: String
+    @State private var purpose: String
+    @State private var batch: String
+    @State private var source: String
+    @State private var expiresAt: Date
 
-    init(connection: PermitConnection, errorMessage: Binding<String?>, onSave: @escaping (PermitGrant) -> Void) {
+    init(connection: PermitConnection, capability: PermitCapability?, original: PermitGrant?,
+         errorMessage: Binding<String?>, onSave: @escaping (PermitGrant) -> Void) {
         self.connection = connection
+        isEditing = original != nil
+        self.capability = capability
         _errorMessage = errorMessage
         self.onSave = onSave
-        _operation = State(initialValue: connection.target.kind == .api ? .get : .read)
+        _operation = State(initialValue: capability?.operation ?? .get)
+        _route = State(initialValue: capability?.route ?? "")
+        _purpose = State(initialValue: original?.purpose ?? "")
+        _batch = State(initialValue: original?.batch ?? "")
+        _source = State(initialValue: original?.source ?? "本机手动授权")
+        _expiresAt = State(initialValue: original?.expiresAt ?? Date.now.addingTimeInterval(3600))
     }
 
     private var grant: PermitGrant {
@@ -543,13 +666,15 @@ private struct ConnectionGrantEditor: View {
 
     var body: some View {
         Form {
-            Section("授权给 \(connection.alias)") {
-                Picker("操作", selection: $operation) {
-                    ForEach(PermitOperation.allCases.filter { $0.isAPI == (connection.target.kind == .api) }) {
-                        Text($0.label).tag($0)
+            Section(isEditing ? "调整 \(connection.alias) 的授权" : "授权给 \(connection.alias)") {
+                if let capability {
+                    LabeledContent("能力", value: capability.label)
+                } else {
+                    Picker("HTTP 方法", selection: $operation) {
+                        ForEach(PermitOperation.allCases.filter(\.isAPI)) { Text($0.label).tag($0) }
                     }
+                    TextField("接口路径", text: $route, prompt: Text("/资源路径"))
                 }
-                if operation.isAPI { TextField("接口路径", text: $route, prompt: Text("/资源路径")) }
                 TextField("用途", text: $purpose)
                 if operation.supportsBatch {
                     TextField(operation.requiresBatch ? "批次编号" : "批次编号（可选）", text: $batch)
@@ -566,7 +691,7 @@ private struct ConnectionGrantEditor: View {
                     errorMessage = nil
                     dismiss()
                 }
-                Button("保存授权") {
+                Button(isEditing ? "保存调整" : "保存授权") {
                     errorMessage = nil
                     let current = grant
                     if current.isValid { onSave(current) }

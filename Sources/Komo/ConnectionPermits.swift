@@ -69,6 +69,15 @@ enum PermitOperation: String, CaseIterable, Codable, Identifiable {
     var supportsBatch: Bool { isAPI || requiresBatch }
 }
 
+struct PermitCapability: Codable, Hashable, Identifiable {
+    let operation: PermitOperation
+    var route = ""
+
+    var id: Self { self }
+
+    var label: String { route.isEmpty ? operation.label : "\(operation.label) \(route)" }
+}
+
 struct ConnectionTarget: Codable, Equatable {
     var kind: ConnectionKind = .postgresql
     var environment = ""
@@ -108,6 +117,21 @@ struct PermitConnection: Codable, Identifiable {
     var credentialID: UUID?
     var paused = false
     var importedAuthorization: ImportedAuthorization?
+    var disabledCapabilities: Set<PermitCapability>?
+
+    func isEnabled(_ capability: PermitCapability) -> Bool {
+        !(disabledCapabilities?.contains(capability) ?? false)
+    }
+
+    mutating func setEnabled(_ enabled: Bool, for capability: PermitCapability) {
+        var disabled = disabledCapabilities ?? []
+        if enabled {
+            disabled.remove(capability)
+        } else {
+            disabled.insert(capability)
+        }
+        disabledCapabilities = disabled.isEmpty ? nil : disabled
+    }
 
     var group: PermitGroup { PermitGroup(kind: target.kind) }
 
@@ -130,6 +154,8 @@ struct PermitGrant: Codable, Identifiable {
     var expiresAt: Date
     let grantedAt: Date
     var revokedAt: Date?
+
+    var capability: PermitCapability { PermitCapability(operation: operation, route: route) }
 
     func isCurrent(for connection: PermitConnection, at date: Date) -> Bool {
         connectionID == connection.id && targetRevision == connection.targetRevision &&
@@ -172,12 +198,13 @@ enum PermitDecision: String, Codable {
     case incompleteTarget = "incomplete_target"
     case wrongOperation = "wrong_operation"
     case noGrant = "no_valid_grant"
+    case disabledCapability = "capability_disabled"
     case missingCredential = "missing_credential"
     case localStateUnavailable = "local_state_unavailable"
 }
 
 struct PermitRegistry: Codable {
-    fileprivate static let currentVersion = 2
+    fileprivate static let currentVersion = 3
     fileprivate(set) var version = Self.currentVersion
     var revision: UUID?
     var connections: [PermitConnection] = []
@@ -224,6 +251,19 @@ struct PermitRegistry: Codable {
         return revoked
     }
 
+    mutating func applyGrant(_ grant: PermitGrant, replacing previousID: UUID?, at date: Date,
+                             enablingCapability: Bool = false) -> Bool {
+        guard let index = connections.firstIndex(where: { $0.id == grant.connectionID }) else { return false }
+        let connection = connections[index]
+        guard connection.target.isComplete, grant.isValid, grant.isCurrent(for: connection, at: date),
+              grant.operation.isAPI == (connection.group == .api),
+              !grants.contains(where: { $0.id == grant.id }) else { return false }
+        if let previousID, !revoke([previousID], for: connection, at: date) { return false }
+        grants.append(grant)
+        if enablingCapability { connections[index].setEnabled(true, for: grant.capability) }
+        return true
+    }
+
     func decision(for request: PermitRequest, at now: Date, credentialExists: (UUID) -> Bool) -> PermitDecision {
         guard request.hasValidScope else { return .invalidRequest }
         guard let connection = connections.first(where: { $0.alias == request.connection }) else {
@@ -232,10 +272,12 @@ struct PermitRegistry: Codable {
         guard pauseScope(for: connection) == nil else { return .paused }
         guard connection.target.isComplete else { return .incompleteTarget }
         guard request.operation.isAPI == (connection.target.kind == .api) else { return .wrongOperation }
+        let capability = PermitCapability(operation: request.operation, route: request.route ?? "")
         guard grants.contains(where: {
-            $0.isCurrent(for: connection, at: now) && $0.operation == request.operation &&
-            $0.route == (request.route ?? "") && $0.purpose == request.purpose && $0.batch == (request.batch ?? "")
+            $0.isCurrent(for: connection, at: now) && $0.capability == capability &&
+            $0.purpose == request.purpose && $0.batch == (request.batch ?? "")
         }) else { return .noGrant }
+        guard connection.isEnabled(capability) else { return .disabledCapability }
         guard let credentialID = connection.credentialID, credentialExists(credentialID) else {
             return .missingCredential
         }

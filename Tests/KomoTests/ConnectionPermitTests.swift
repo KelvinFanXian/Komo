@@ -220,9 +220,82 @@ final class ConnectionPermitTests: XCTestCase {
         registry.setAllPaused(true)
         _ = try file.save(registry)
         registry = try file.load()
-        XCTAssertEqual(registry.version, 2)
+        XCTAssertEqual(registry.version, 3)
         XCTAssertEqual(registry.pauseScope(for: connection), .all)
         XCTAssertEqual(registry.grants.map(\.id), fixtureRegistry.grants.map(\.id))
+    }
+
+    func testAdjustingGrantReplacesItsScopeAndRejectsAStaleEdit() throws {
+        let (fixtureRegistry, connection) = fixture(operation: .read)
+        var registry = fixtureRegistry
+        let original = try XCTUnwrap(registry.grants.first)
+        let read = PermitRequest(connection: connection.alias, operation: .read, purpose: original.purpose)
+        let write = PermitRequest(connection: connection.alias, operation: .write, purpose: "corrected",
+                                  batch: "sample-batch")
+        var replacement = PermitGrant(connectionID: connection.id, targetRevision: connection.targetRevision,
+                                      operation: .write, purpose: write.purpose, source: "test",
+                                      expiresAt: now.addingTimeInterval(300), grantedAt: now)
+
+        XCTAssertFalse(registry.applyGrant(replacement, replacing: original.id, at: now))
+        XCTAssertNil(registry.grants.first?.revokedAt)
+        XCTAssertEqual(registry.decision(for: read, at: now) { _ in true }, .allowed)
+
+        replacement.batch = try XCTUnwrap(write.batch)
+        XCTAssertTrue(registry.applyGrant(replacement, replacing: original.id, at: now))
+        XCTAssertEqual(registry.grants.first?.revokedAt, now)
+        XCTAssertEqual(registry.decision(for: read, at: now) { _ in true }, .noGrant)
+        XCTAssertEqual(registry.decision(for: write, at: now) { _ in true }, .allowed)
+
+        replacement.id = UUID()
+        XCTAssertFalse(registry.applyGrant(replacement, replacing: original.id, at: now))
+        XCTAssertEqual(registry.grants.count, 2)
+    }
+
+    func testUncheckingDatabaseCapabilityPreservesOtherCapabilitiesAndExpiry() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = PermitFile(directory: directory)
+        let (fixtureRegistry, connection) = fixture(operation: .read)
+        var registry = fixtureRegistry
+        let write = PermitGrant(connectionID: connection.id, targetRevision: connection.targetRevision,
+                                operation: .write, purpose: "write", batch: "fixture-01", source: "test",
+                                expiresAt: now.addingTimeInterval(300), grantedAt: now)
+        let readRequest = PermitRequest(connection: connection.alias, operation: .read, purpose: "fixture")
+        let writeRequest = PermitRequest(connection: connection.alias, operation: .write,
+                                         purpose: write.purpose, batch: write.batch)
+
+        XCTAssertTrue(registry.applyGrant(write, replacing: nil, at: now))
+        registry.connections[0].setEnabled(false, for: write.capability)
+        _ = try file.save(registry)
+        registry = try file.load()
+        XCTAssertEqual(registry.decision(for: readRequest, at: now) { _ in true }, .allowed)
+        XCTAssertEqual(registry.decision(for: writeRequest, at: now) { _ in true }, .disabledCapability)
+
+        registry.connections[0].setEnabled(true, for: write.capability)
+        XCTAssertEqual(registry.decision(for: writeRequest, at: now) { _ in true }, .allowed)
+        XCTAssertEqual(registry.decision(for: writeRequest, at: write.expiresAt) { _ in true }, .noGrant)
+        XCTAssertEqual(registry.grants.first(where: { $0.id == write.id })?.expiresAt, write.expiresAt)
+    }
+
+    func testAPICapabilityCheckboxScopesToMethodAndPath() {
+        let (fixtureRegistry, connection) = fixture(operation: .get, route: "/one")
+        var registry = fixtureRegistry
+        let second = PermitGrant(connectionID: connection.id, targetRevision: connection.targetRevision,
+                                 operation: .get, route: "/two", purpose: "fixture", source: "test",
+                                 expiresAt: now.addingTimeInterval(300), grantedAt: now)
+        let firstRequest = PermitRequest(connection: connection.alias, operation: .get, route: "/one", purpose: "fixture")
+        let secondRequest = PermitRequest(connection: connection.alias, operation: .get, route: "/two", purpose: "fixture")
+        XCTAssertTrue(registry.applyGrant(second, replacing: nil, at: now))
+        registry.connections[0].setEnabled(false, for: PermitCapability(operation: .get, route: "/one"))
+        XCTAssertEqual(registry.decision(for: firstRequest, at: now) { _ in true }, .disabledCapability)
+        XCTAssertEqual(registry.decision(for: secondRequest, at: now) { _ in true }, .allowed)
+
+        let revised = PermitGrant(connectionID: connection.id, targetRevision: connection.targetRevision,
+                                  operation: .get, route: "/one", purpose: "corrected", source: "test",
+                                  expiresAt: now.addingTimeInterval(300), grantedAt: now)
+        XCTAssertTrue(registry.applyGrant(revised, replacing: registry.grants[0].id, at: now))
+        let revisedRequest = PermitRequest(connection: connection.alias, operation: .get, route: "/one", purpose: "corrected")
+        XCTAssertEqual(registry.decision(for: revisedRequest, at: now) { _ in true }, .disabledCapability)
     }
 
     private func fixture(operation: PermitOperation, route: String = "", batch: String = "")
