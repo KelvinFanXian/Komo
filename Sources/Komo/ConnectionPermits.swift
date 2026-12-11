@@ -259,8 +259,12 @@ struct PermitRegistry: Codable {
               grant.operation.isAPI == (connection.group == .api),
               !grants.contains(where: { $0.id == grant.id }) else { return false }
         if let previousID, !revoke([previousID], for: connection, at: date) { return false }
+        if enablingCapability && !connection.isEnabled(grant.capability) {
+            let olderScopes = grants.filter { $0.capability == grant.capability && $0.isCurrent(for: connection, at: date) }
+            revoke(Set(olderScopes.map(\.id)), for: connection, at: date)
+            connections[index].setEnabled(true, for: grant.capability)
+        }
         grants.append(grant)
-        if enablingCapability { connections[index].setEnabled(true, for: grant.capability) }
         return true
     }
 

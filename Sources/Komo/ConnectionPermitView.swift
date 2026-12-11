@@ -1,10 +1,123 @@
 import SwiftUI
 
+private enum ConnectionVisualStatus {
+    case active, paused(PermitPauseScope), missingCredential, ungranted
+
+    var label: String {
+        switch self {
+        case .active: "许可有效"
+        case .paused(.all): "全局已暂停"
+        case .paused(.group): "分组已暂停"
+        case .paused(.connection): "连接已暂停"
+        case .missingCredential: "凭据待登记"
+        case .ungranted: "未授权"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .active: "checkmark"
+        case .paused: "pause.fill"
+        case .missingCredential: "key.fill"
+        case .ungranted: "minus"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .active: Color(red: 0.08, green: 0.48, blue: 0.34)
+        case .paused: Color(red: 0.69, green: 0.18, blue: 0.28)
+        case .missingCredential: Palette.amber
+        case .ungranted: Color(red: 0.46, green: 0.49, blue: 0.55)
+        }
+    }
+
+    var needsCapabilityMarker: Bool {
+        switch self {
+        case .paused, .missingCredential: true
+        case .active, .ungranted: false
+        }
+    }
+}
+
+private struct ConnectionTypeIcon: View {
+    let kind: ConnectionKind
+    let status: ConnectionVisualStatus
+
+    private var color: Color {
+        switch kind {
+        case .postgresql: Color(red: 0.20, green: 0.40, blue: 0.63)
+        case .sqlServer: Color(red: 0.64, green: 0.20, blue: 0.28)
+        case .api: Palette.indigo
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 9).fill(color.opacity(0.1))
+            switch kind {
+            case .postgresql:
+                PostgreSQLElephant()
+                    .stroke(color, style: StrokeStyle(lineWidth: 1.45, lineCap: .round, lineJoin: .round))
+                    .frame(width: 24, height: 24)
+            case .sqlServer:
+                Image(systemName: "server.rack").font(.system(size: 19, weight: .semibold))
+            case .api:
+                Image(systemName: "network").font(.system(size: 19, weight: .semibold))
+            }
+        }
+        .foregroundStyle(color)
+        .frame(width: 38, height: 38)
+        .overlay(alignment: .bottomTrailing) {
+            Image(systemName: status.symbol)
+                .font(.system(size: 7, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 14, height: 14)
+                .background(status.color, in: Circle())
+                .overlay(Circle().strokeBorder(.white, lineWidth: 1))
+                .offset(x: 3, y: 3)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(kind.label)，\(status.label)")
+        .help("\(kind.label) · \(status.label)")
+    }
+}
+
+private struct PostgreSQLElephant: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        // Draw the ears and trunk in a square, then scale to the icon bounds.
+        path.move(to: CGPoint(x: 8, y: 8))
+        path.addCurve(to: CGPoint(x: 3, y: 15),
+                      control1: CGPoint(x: 2, y: 3), control2: CGPoint(x: 0.5, y: 10))
+        path.addQuadCurve(to: CGPoint(x: 7.5, y: 16), control: CGPoint(x: 5, y: 18))
+        path.move(to: CGPoint(x: 16, y: 8))
+        path.addCurve(to: CGPoint(x: 21, y: 15),
+                      control1: CGPoint(x: 22, y: 3), control2: CGPoint(x: 23.5, y: 10))
+        path.addQuadCurve(to: CGPoint(x: 17, y: 16), control: CGPoint(x: 19, y: 17))
+        path.move(to: CGPoint(x: 9.5, y: 15.5))
+        path.addCurve(to: CGPoint(x: 8.5, y: 6.5),
+                      control1: CGPoint(x: 6.5, y: 13), control2: CGPoint(x: 6.5, y: 8.5))
+        path.addQuadCurve(to: CGPoint(x: 16, y: 6.5), control: CGPoint(x: 12, y: 3))
+        path.addCurve(to: CGPoint(x: 15, y: 14.5),
+                      control1: CGPoint(x: 18, y: 8.5), control2: CGPoint(x: 17.5, y: 12))
+        path.addQuadCurve(to: CGPoint(x: 15, y: 18.5), control: CGPoint(x: 15, y: 17))
+        path.addQuadCurve(to: CGPoint(x: 10, y: 20), control: CGPoint(x: 13.5, y: 23))
+        path.move(to: CGPoint(x: 9.8, y: 10.7))
+        path.addLine(to: CGPoint(x: 10.2, y: 10.7))
+        path.move(to: CGPoint(x: 14, y: 10.7))
+        path.addLine(to: CGPoint(x: 14.4, y: 10.7))
+        return path.applying(CGAffineTransform(scaleX: rect.width / 24, y: rect.height / 24))
+            .offsetBy(dx: rect.minX, dy: rect.minY)
+    }
+}
+
 struct ConnectionPermitView: View {
     @State private var registry = PermitRegistry()
     @State private var search = ""
     @State private var collapsedGroups: Set<PermitGroup> = []
     @State private var expandedConnections: Set<UUID> = []
+    @State private var selectedCapabilities: [UUID: PermitCapability] = [:]
     @State private var editor: Editor?
     @State private var pendingRevoke: RevokeRequest?
     @State private var errorMessage: String?
@@ -14,9 +127,7 @@ struct ConnectionPermitView: View {
 
     private struct GrantEdit {
         let connection: PermitConnection
-        let capability: PermitCapability?
         var original: PermitGrant?
-        var enableOnSave = false
     }
 
     private enum Editor: Identifiable {
@@ -49,8 +160,8 @@ struct ConnectionPermitView: View {
             case .connection(let connection):
                 ConnectionPermitEditor(connection: connection, errorMessage: $errorMessage, onSave: saveConnection)
             case .grant(let edit):
-                ConnectionGrantEditor(connection: edit.connection, capability: edit.capability,
-                                      original: edit.original, errorMessage: $errorMessage) { grant in
+                ConnectionGrantEditor(connection: edit.connection, original: edit.original,
+                                      errorMessage: $errorMessage) { grant in
                     saveGrant(grant, edit: edit)
                 }
             }
@@ -162,7 +273,10 @@ struct ConnectionPermitView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("\(collapsed ? "展开" : "折叠")\(group.title)分组")
                 if paused {
-                    Text("整组已暂停").font(.caption).foregroundStyle(Palette.amber)
+                    Image(systemName: "pause.circle.fill")
+                        .foregroundStyle(Palette.indigo)
+                        .help("分组已暂停")
+                        .accessibilityLabel("分组已暂停")
                 }
                 Spacer()
                 ActionIconButton(title: paused ? "取消\(group.title)分组暂停" : "暂停全部\(group.title)许可",
@@ -183,53 +297,58 @@ struct ConnectionPermitView: View {
         let hasCredential = connection.credentialID.map(PermitKeychain.exists) ?? false
         let grants = registry.grants.filter { $0.connectionID == connection.id }.sorted { $0.grantedAt > $1.grantedAt }
         let current = grants.filter { $0.isCurrent(for: connection, at: now) }
-        let pause = registry.pauseScope(for: connection)
         let enabled = current.filter { connection.isEnabled($0.capability) }
-        let status = cardStatus(pause: pause, hasCredential: hasCredential, hasGrants: !enabled.isEmpty)
+        let capabilities = Set(enabled.map(\.capability)).sorted(by: capabilityOrder)
+        let status: ConnectionVisualStatus
+        if let pause = registry.pauseScope(for: connection) { status = .paused(pause) }
+        else if !hasCredential { status = .missingCredential }
+        else { status = capabilities.isEmpty ? .ungranted : .active }
+
         return VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 12) {
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(status.color)
-                    .frame(width: 5, height: 36)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        Text(connection.importedAuthorization?.title ?? connection.alias)
-                            .font(.headline)
-                            .foregroundStyle(Palette.ink)
-                            .lineLimit(1)
-                        Text(status.label)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(status.color)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(status.color.opacity(0.10), in: Capsule())
-                            .fixedSize()
-                    }
-                    HStack(spacing: 8) {
+            HStack(spacing: 11) {
+                ConnectionTypeIcon(kind: connection.target.kind, status: status)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(connection.importedAuthorization?.title ?? connection.alias)
+                        .font(.headline)
+                        .foregroundStyle(Palette.ink)
+                        .lineLimit(1)
+                    HStack(spacing: 7) {
+                        accountLine(connection)
+                            .layoutPriority(1)
+                        Text("·").foregroundStyle(.tertiary).accessibilityHidden(true)
                         Text(connectionSubtitle(connection))
-                            .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
-                        if pause != nil && !hasCredential {
-                            Text("凭据待登记").font(.caption).foregroundStyle(.secondary)
-                        }
                     }
+                    .font(.caption.monospaced())
                 }
                 Spacer(minLength: 4)
-                cardActions(connection, grants: current, hasCredential: hasCredential, expanded: expanded)
+                cardActions(connection, hasCredential: hasCredential, expanded: expanded)
             }
-            permissionOverview(connection, grants: current, hasCredential: hasCredential, pause: pause)
+
+            if !capabilities.isEmpty {
+                capabilityList(capabilities, connection: connection, status: status)
+                    .padding(.leading, 49)
+                if let selection = selectedCapabilities[connection.id], capabilities.contains(selection) {
+                    capabilityDetails(selection, connection: connection, grants: enabled.filter { $0.capability == selection })
+                        .padding(.leading, 49)
+                }
+            }
+
             if expanded {
                 Divider()
-                let history = grants.filter { !$0.isCurrent(for: connection, at: now) }
-                connectionDetail(connection, history: history, now: now, hasCredential: hasCredential)
+                let history = grants.filter {
+                    !$0.isCurrent(for: connection, at: now) || !connection.isEnabled($0.capability)
+                }
+                connectionDetail(connection, current: current, history: history, now: now, hasCredential: hasCredential)
             }
         }
         .padding(.horizontal, 15)
         .padding(.vertical, 11)
-        .background(.white, in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Palette.ink.opacity(0.07)))
+        .background(.white, in: RoundedRectangle(cornerRadius: 12))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.ink.opacity(0.08)).allowsHitTesting(false)
+        }
     }
 
     private func connectionSubtitle(_ connection: PermitConnection) -> String {
@@ -238,36 +357,38 @@ struct ConnectionPermitView: View {
             .filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
-    private func cardStatus(pause: PermitPauseScope?, hasCredential: Bool, hasGrants: Bool)
-        -> (label: String, color: Color) {
-        if let pause { return (pauseLabel(pause), Palette.amber) }
-        if !hasCredential { return ("凭据待登记", Palette.amber) }
-        return hasGrants ? ("许可有效", Palette.teal) : ("未授权", .secondary)
-    }
-
-    private func pauseLabel(_ scope: PermitPauseScope) -> String {
-        switch scope {
-        case .all: "全局已暂停"
-        case .group: "分组已暂停"
-        case .connection: "连接已暂停"
+    private func accountLine(_ connection: PermitConnection) -> some View {
+        let account = connection.target.account
+        let historical = connection.importedAuthorization?.fields.first { $0.label == "历史账号" }?.value
+        let isHistorical = account.isEmpty && historical != nil
+        let value = account.isEmpty ? historical ?? "—" : account
+        let description = isHistorical ? "历史账号：\(value)" : account.isEmpty ? "账号待登记" : "账号：\(value)"
+        return Label {
+            Text(isHistorical ? "\(value)（历史）" : value).lineLimit(1)
+        } icon: {
+            Image(systemName: isHistorical ? "clock.arrow.circlepath" : "person.crop.circle")
         }
+        .foregroundStyle(isHistorical || account.isEmpty ? Color.secondary : Palette.ink)
+        .help(description)
+        .accessibilityLabel(description)
     }
 
-    private func cardActions(_ connection: PermitConnection, grants: [PermitGrant], hasCredential: Bool,
-                             expanded: Bool) -> some View {
+    private func cardActions(_ connection: PermitConnection, hasCredential: Bool, expanded: Bool) -> some View {
         HStack(spacing: 8) {
             if !connection.target.isComplete {
-                Button("补全连接资料", systemImage: "pencil") { editor = .connection(connection) }
+                Button("补全资料", systemImage: "pencil") { editor = .connection(connection) }
             } else if !hasCredential {
-                Button("登记凭据", systemImage: "key") { editor = .connection(connection) }
-            }
-            if grants.count > 1 {
-                Button("收回全部", role: .destructive) {
-                    pendingRevoke = RevokeRequest(connection: connection, grants: grants)
+                ActionIconButton(title: "登记凭据", symbol: "key", tint: Palette.amber) {
+                    editor = .connection(connection)
                 }
             }
-            Button(connection.paused ? "取消连接暂停" : "暂停连接",
-                   systemImage: connection.paused ? "play.fill" : "pause.fill") {
+            Button("授权", systemImage: "plus") {
+                editor = .grant(GrantEdit(connection: connection))
+            }
+            .disabled(!connection.target.isComplete)
+            .help(connection.target.isComplete ? "新增连接权限" : "补全连接资料后可授权")
+            ActionIconButton(title: connection.paused ? "取消连接暂停" : "暂停连接",
+                             symbol: connection.paused ? "play.fill" : "pause.fill") {
                 updateRegistry { registry in
                     if let index = registry.connections.firstIndex(where: { $0.id == connection.id }) {
                         registry.connections[index].paused.toggle()
@@ -282,109 +403,84 @@ struct ConnectionPermitView: View {
         .controlSize(.small)
     }
 
-    private func permissionOverview(_ connection: PermitConnection, grants: [PermitGrant], hasCredential: Bool,
-                                    pause: PermitPauseScope?) -> some View {
-        let capabilities = capabilities(for: connection)
-        let columns = connection.group == .database
-            ? Array(repeating: GridItem(.flexible(minimum: 0), spacing: 12, alignment: .leading), count: 3)
-            : [GridItem(.adaptive(minimum: 200), spacing: 12, alignment: .leading)]
-        return VStack(alignment: .leading, spacing: 6) {
-            if connection.group == .api {
-                HStack {
-                    Text(capabilities.isEmpty ? "尚无接口权限" : "接口权限")
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("新增接口权限", systemImage: "plus") {
-                        editor = .grant(GrantEdit(connection: connection, capability: nil, enableOnSave: true))
-                    }
-                    .disabled(!connection.target.isComplete)
-                }
-                .font(.callout)
-            }
-            if !capabilities.isEmpty {
-                LazyVGrid(columns: columns, alignment: .leading, spacing: 6) {
-                    ForEach(capabilities) { capability in
-                        capabilityCheckbox(capability, connection: connection,
-                                           hasGrants: grants.contains { $0.capability == capability },
-                                           hasCredential: hasCredential, pause: pause)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Palette.paper, in: RoundedRectangle(cornerRadius: 8))
-            }
-            if !grants.isEmpty {
+    private func capabilityOrder(_ lhs: PermitCapability, _ rhs: PermitCapability) -> Bool {
+        let order = PermitOperation.allCases
+        if lhs.operation != rhs.operation {
+            return (order.firstIndex(of: lhs.operation) ?? order.endIndex)
+                < (order.firstIndex(of: rhs.operation) ?? order.endIndex)
+        }
+        return lhs.route < rhs.route
+    }
+
+    private func capabilityList(_ capabilities: [PermitCapability], connection: PermitConnection,
+                                status: ConnectionVisualStatus) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
                 ForEach(capabilities) { capability in
-                    let matching = grants.filter { $0.capability == capability }
-                    if !matching.isEmpty {
-                        capabilityDetails(capability, connection: connection, grants: matching)
-                    }
+                    capabilityChip(capability, connection: connection, status: status)
                 }
             }
-            if let source = connection.importedAuthorization?.fields.first(where: {
-                $0.label == "权限" || $0.label == "接口权限"
-            }) {
-                Text("原清单（仅供追溯） · \(source.value)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .help(source.value)
-                    .textSelection(.enabled)
-            }
-        }
-        .controlSize(.small)
-    }
+            .fixedSize(horizontal: true, vertical: false)
 
-    private func capabilities(for connection: PermitConnection) -> [PermitCapability] {
-        if connection.group == .database {
-            return [PermitOperation.read, .write, .ddl].map { PermitCapability(operation: $0) }
-        }
-        return Set(registry.grants.filter {
-            $0.connectionID == connection.id && $0.targetRevision == connection.targetRevision
-        }.map(\.capability)).sorted { $0.label < $1.label }
-    }
-
-    private func capabilityCheckbox(_ capability: PermitCapability, connection: PermitConnection,
-                                    hasGrants: Bool, hasCredential: Bool, pause: PermitPauseScope?) -> some View {
-        let checked = hasGrants && connection.isEnabled(capability)
-        let state = cardStatus(pause: pause, hasCredential: hasCredential, hasGrants: hasGrants)
-        let status = hasGrants ? checked ? state.label : "已停用" : "未授权"
-        let label: String
-        switch capability.operation {
-        case .read: label = "读"
-        case .write: label = "写"
-        default: label = capability.label
-        }
-        return HStack(spacing: 6) {
-            Toggle(isOn: Binding(
-                get: { checked },
-                set: { enabled in
-                    if enabled && !hasGrants {
-                        editor = .grant(GrantEdit(connection: connection, capability: capability, enableOnSave: true))
-                    } else {
-                        updateRegistry { registry in
-                            if let index = registry.connections.firstIndex(where: { $0.id == connection.id }) {
-                                registry.connections[index].setEnabled(enabled, for: capability)
-                            }
-                        }
-                    }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: 6, alignment: .leading)],
+                      alignment: .leading, spacing: 6) {
+                ForEach(capabilities) { capability in
+                    capabilityChip(capability, connection: connection, status: status)
                 }
-            )) {
-                Text(label)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
             }
-            .toggleStyle(.checkbox)
-            .font(.callout.weight(.medium))
-            .foregroundStyle(Palette.ink)
-            .disabled(!connection.target.isComplete)
-            .help("\(capability.label) · \(hasGrants ? "启用或停用此能力" : "勾选后填写授权范围")")
-            .accessibilityLabel("\(connection.alias) \(capability.label)")
-            .accessibilityHint(status)
-            Text(status)
-                .font(.caption2)
-                .foregroundStyle(checked ? state.color : Color.secondary)
-                .fixedSize()
+        }
+    }
+
+    private func capabilityChip(_ capability: PermitCapability, connection: PermitConnection,
+                                status: ConnectionVisualStatus) -> some View {
+        let selected = selectedCapabilities[connection.id] == capability
+        return Button {
+            selectedCapabilities[connection.id] = selected ? nil : capability
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: operationSymbol(capability.operation))
+                    .font(.system(size: 13, weight: .medium))
+                if !capability.route.isEmpty {
+                    Text(capability.route)
+                        .font(.caption.monospaced())
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            .padding(.horizontal, 9)
+            .frame(minWidth: 35, minHeight: 25)
+            .foregroundStyle(status.color)
+            .background(status.color.opacity(selected ? 0.18 : 0.09), in: RoundedRectangle(cornerRadius: 6))
+            .overlay(alignment: .topTrailing) {
+                if status.needsCapabilityMarker {
+                    Image(systemName: status.symbol)
+                        .font(.system(size: 6, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 11, height: 11)
+                        .background(status.color, in: Circle())
+                        .overlay(Circle().strokeBorder(.white, lineWidth: 1))
+                        .offset(x: 2, y: -2)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .help("\(capability.label) · \(status.label)")
+        .accessibilityLabel(capability.label)
+        .accessibilityValue(status.label)
+        .accessibilityHint(selected ? "收起授权详情" : "展开授权详情")
+    }
+
+    private func operationSymbol(_ operation: PermitOperation) -> String {
+        switch operation {
+        case .read: "eye"
+        case .write: "pencil"
+        case .ddl: "tablecells"
+        case .get: "arrow.down"
+        case .head: "list.bullet"
+        case .post: "plus"
+        case .put: "arrow.clockwise"
+        case .patch: "pencil"
+        case .delete: "trash"
         }
     }
 
@@ -394,8 +490,10 @@ struct ConnectionPermitView: View {
             HStack {
                 Text(capability.label).fontWeight(.medium).foregroundStyle(Palette.ink)
                 Spacer()
-                Button("新增授权") {
-                    editor = .grant(GrantEdit(connection: connection, capability: capability))
+                if grants.count > 1 {
+                    Button("收回该能力的全部授权", role: .destructive) {
+                        pendingRevoke = RevokeRequest(connection: connection, grants: grants)
+                    }
                 }
             }
             ForEach(grants) { grant in
@@ -407,7 +505,7 @@ struct ConnectionPermitView: View {
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     Button("调整") {
-                        editor = .grant(GrantEdit(connection: connection, capability: capability, original: grant))
+                        editor = .grant(GrantEdit(connection: connection, original: grant))
                     }
                     .accessibilityLabel("调整\(capability.label)授权 \(grant.purpose)")
                     Button("收回", role: .destructive) {
@@ -418,8 +516,9 @@ struct ConnectionPermitView: View {
             }
         }
         .font(.callout)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
+        .controlSize(.small)
+        .padding(8)
+        .background(Palette.paper, in: RoundedRectangle(cornerRadius: 6))
     }
 
     private func grantSummary(_ grant: PermitGrant) -> String {
@@ -427,12 +526,18 @@ struct ConnectionPermitView: View {
         return grant.batch.isEmpty ? expiry : "批次 \(grant.batch) · \(expiry)"
     }
 
-    private func connectionDetail(_ connection: PermitConnection, history: [PermitGrant],
+    private func connectionDetail(_ connection: PermitConnection, current: [PermitGrant], history: [PermitGrant],
                                   now: Date, hasCredential: Bool) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text("连接资料").font(.subheadline.weight(.semibold))
                 Spacer()
+                if current.count > 1 {
+                    Button("收回全部授权", role: .destructive) {
+                        pendingRevoke = RevokeRequest(connection: connection, grants: current)
+                    }
+                    .controlSize(.small)
+                }
                 Button("编辑连接和凭据", systemImage: "pencil") { editor = .connection(connection) }
                     .controlSize(.small)
             }
@@ -443,7 +548,7 @@ struct ConnectionPermitView: View {
                 detailRow("钥匙串凭据", value: hasCredential ? "已登记" : "待登记")
             }
             if !history.isEmpty {
-                DisclosureGroup("已失效的授权记录") {
+                DisclosureGroup("授权历史") {
                     VStack(alignment: .leading, spacing: 6) {
                         ForEach(history) { grant in
                             historyRow(grant, for: connection, now: now)
@@ -486,6 +591,7 @@ struct ConnectionPermitView: View {
         if grant.revokedAt != nil { status = "已收回或替换" }
         else if grant.targetRevision != connection.targetRevision { status = "目标已变更" }
         else if grant.expiresAt <= now { status = "已到期" }
+        else if !connection.isEnabled(grant.capability) { status = "已停用" }
         else { status = "尚未生效" }
 
         return HStack(alignment: .top) {
@@ -536,7 +642,7 @@ struct ConnectionPermitView: View {
     private func saveGrant(_ grant: PermitGrant, edit: GrantEdit) {
         var updated = registry
         guard updated.applyGrant(grant, replacing: edit.original?.id, at: .now,
-                                 enablingCapability: edit.enableOnSave) else {
+                                 enablingCapability: edit.original == nil) else {
             errorMessage = "授权或连接已变更，请关闭后重新打开授权编辑。"
             return
         }
@@ -678,15 +784,15 @@ private struct ConnectionGrantEditor: View {
     @State private var source: String
     @State private var expiresAt: Date
 
-    init(connection: PermitConnection, capability: PermitCapability?, original: PermitGrant?,
+    init(connection: PermitConnection, original: PermitGrant?,
          errorMessage: Binding<String?>, onSave: @escaping (PermitGrant) -> Void) {
         self.connection = connection
         isEditing = original != nil
-        self.capability = capability
+        capability = original?.capability
         _errorMessage = errorMessage
         self.onSave = onSave
-        _operation = State(initialValue: capability?.operation ?? .get)
-        _route = State(initialValue: capability?.route ?? "")
+        _operation = State(initialValue: original?.operation ?? (connection.group == .database ? .read : .get))
+        _route = State(initialValue: original?.route ?? "")
         _purpose = State(initialValue: original?.purpose ?? "")
         _batch = State(initialValue: original?.batch ?? "")
         _source = State(initialValue: original?.source ?? "本机手动授权")
@@ -705,10 +811,12 @@ private struct ConnectionGrantEditor: View {
                 if let capability {
                     LabeledContent("能力", value: capability.label)
                 } else {
-                    Picker("HTTP 方法", selection: $operation) {
-                        ForEach(PermitOperation.allCases.filter(\.isAPI)) { Text($0.label).tag($0) }
+                    Picker(connection.group == .api ? "HTTP 方法" : "能力", selection: $operation) {
+                        ForEach(PermitOperation.allCases.filter { $0.isAPI == (connection.group == .api) }) {
+                            Text($0.label).tag($0)
+                        }
                     }
-                    TextField("接口路径", text: $route, prompt: Text("/资源路径"))
+                    if operation.isAPI { TextField("接口路径", text: $route, prompt: Text("/资源路径")) }
                 }
                 TextField("用途", text: $purpose)
                 if operation.supportsBatch {
@@ -716,6 +824,10 @@ private struct ConnectionGrantEditor: View {
                 }
                 TextField("授权来源", text: $source)
                 DatePicker("有效至", selection: $expiresAt)
+                if !isEditing && !connection.isEnabled(grant.capability) {
+                    Text("这项能力此前已停用，保存后只启用本次填写的范围。")
+                        .foregroundStyle(.secondary)
+                }
             }
             if let errorMessage {
                 Text(errorMessage).foregroundStyle(.red)

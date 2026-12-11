@@ -298,6 +298,24 @@ final class ConnectionPermitTests: XCTestCase {
         XCTAssertEqual(registry.decision(for: revisedRequest, at: now) { _ in true }, .disabledCapability)
     }
 
+    func testAuthorizingDisabledCapabilityDoesNotRestoreOlderScope() throws {
+        let (fixtureRegistry, connection) = fixture(operation: .read)
+        var registry = fixtureRegistry
+        let original = try XCTUnwrap(registry.grants.first)
+        let authorization = PermitGrant(connectionID: connection.id, targetRevision: connection.targetRevision,
+                                        operation: .read, purpose: "new-purpose", source: "test",
+                                        expiresAt: now.addingTimeInterval(300), grantedAt: now)
+        let oldRequest = PermitRequest(connection: connection.alias, operation: .read, purpose: original.purpose)
+        let newRequest = PermitRequest(connection: connection.alias, operation: .read, purpose: authorization.purpose)
+        registry.connections[0].setEnabled(false, for: original.capability)
+        XCTAssertEqual(registry.decision(for: oldRequest, at: now) { _ in true }, .disabledCapability)
+
+        XCTAssertTrue(registry.applyGrant(authorization, replacing: nil, at: now, enablingCapability: true))
+        XCTAssertEqual(registry.grants.first?.revokedAt, now)
+        XCTAssertEqual(registry.decision(for: oldRequest, at: now) { _ in true }, .noGrant)
+        XCTAssertEqual(registry.decision(for: newRequest, at: now) { _ in true }, .allowed)
+    }
+
     private func fixture(operation: PermitOperation, route: String = "", batch: String = "")
         -> (PermitRegistry, PermitConnection) {
         let connection = PermitConnection(alias: "example",
