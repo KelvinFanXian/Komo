@@ -444,6 +444,19 @@ enum PermitKeychain {
         return SecItemCopyMatching(attributes as CFDictionary, &result) == errSecSuccess
     }
 
+    static func read(_ id: UUID) throws -> String {
+        var attributes = query(id)
+        attributes[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(attributes as CFDictionary, &result)
+        guard status == errSecSuccess else { throw PermitStorageError.keychain(status) }
+        guard let data = result as? Data, let secret = String(data: data, encoding: .utf8),
+              !secret.isEmpty, !secret.utf8.contains(0) else {
+            throw PermitStorageError.invalidData
+        }
+        return secret
+    }
+
     static func remove(_ id: UUID) throws {
         let status = SecItemDelete(query(id) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {

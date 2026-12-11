@@ -33,6 +33,9 @@ enum KomoEntry {
         if arguments.first == "permit" {
             exit(PermitCommand.run(arguments: arguments.dropFirst()))
         }
+        if arguments.first == "mcp" {
+            exit(KomoMCP.run(arguments: arguments.dropFirst()))
+        }
         KomoApp.main()
     }
 }

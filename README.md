@@ -50,7 +50,17 @@ printf '%s' '{"connection":"example","operation":"read","purpose":"fixture"}' \
 
 写入或 DDL 可在授权详情点「复制许可请求」，得到含内部批次编号的 JSON。API 读写授权用于登记能力。实际调用仍需登记目标和凭据并取得具体接口许可。已有的接口级许可继续以 `route` 和 HTTP 方法校验。退出码 0 表示当前允许，1 表示拒绝，64 表示命令用法错误。标准输出只包含 `allowed` 和 `decision`，供本机工具判断。
 
-首版提供本机许可检查，数据库和 API 执行适配器需另行接入。对同一 macOS 账号下可直接访问目标的进程，许可检查属于调用方接入约定。接入实际执行时应由本机执行器在执行前调用同一判定，并限制 Agent 的直连权限。
+#### Codex 本机只读 MCP
+
+安装 Komo 后，使用 `codex mcp add komo -- /Applications/Komo.app/Contents/MacOS/Komo mcp stdio` 注册，或在 Codex 的 MCP 设置中以 STDIO 类型添加同一命令。PostgreSQL 查询需要本机安装 Homebrew 的 `libpq`，可运行 `brew install libpq`。
+
+`database_read` 传入连接代号、Komo 已登记的用途代码及一条 PostgreSQL 查询。Komo 在本机核验当次许可，从本机登记和钥匙串取得连接资料，确认数据库、会话账号和事务只读状态后执行查询。结果最多返回 100 行。每次调用重新读取许可，暂停和撤销会作用于后续调用。
+
+示例参数使用下列虚构代号和用途。
+
+```json
+{"connection":"example","purpose":"fixture","sql":"SELECT 1 AS probe"}
+```
 
 ## 构建
 
@@ -62,7 +72,7 @@ swift test --disable-sandbox
 open .build/app/Komo.app
 ```
 
-项目不依赖第三方运行库。`lsof`、`ps` 与 `git` 使用 macOS 上的系统命令。首次打开时会自动发现当前用户在主目录下开发 worktree 中的监听进程和未监听的 Java JAR 进程；其他目录可手动选择。
+桌面监控和许可检查不依赖第三方运行库。`lsof`、`ps` 与 `git` 使用 macOS 上的系统命令。首次打开时会自动发现当前用户在主目录下开发 worktree 中的监听进程和未监听的 Java JAR 进程；其他目录可手动选择。
 
 ## 安装到当前 Mac
 
