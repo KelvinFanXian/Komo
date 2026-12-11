@@ -1,0 +1,131 @@
+import Foundation
+import XCTest
+@testable import Komo
+
+final class ConnectionPermitTests: XCTestCase {
+    private let now = Date(timeIntervalSince1970: 2_000_000_000)
+
+    func testChecksBatchScopeAndCredentialBeforeAllowingWrite() {
+        let (registry, connection) = fixture(operation: .write, batch: "sample-01")
+        let request = PermitRequest(connection: connection.alias, operation: .write,
+                                    purpose: "fixture", batch: "sample-01")
+        XCTAssertEqual(registry.decision(for: request, at: now) { $0 == connection.credentialID }, .allowed)
+        XCTAssertEqual(registry.decision(for: request, at: now) { _ in false }, .missingCredential)
+
+        var wrongBatch = request
+        wrongBatch.batch = "sample-02"
+        XCTAssertEqual(registry.decision(for: wrongBatch, at: now) { _ in true }, .noGrant)
+        wrongBatch.batch = nil
+        XCTAssertEqual(registry.decision(for: wrongBatch, at: now) { _ in true }, .invalidRequest)
+        let otherPurpose = PermitRequest(connection: connection.alias, operation: .write,
+                                         purpose: "other", batch: "sample-01")
+        XCTAssertEqual(registry.decision(for: otherPurpose, at: now) { _ in true }, .noGrant)
+        let ddl = PermitRequest(connection: connection.alias, operation: .ddl,
+                                purpose: "fixture", batch: "sample-01")
+        XCTAssertEqual(registry.decision(for: ddl, at: now) { _ in true }, .noGrant)
+    }
+
+    func testDeniesExpiredRevokedPausedAndChangedTargets() {
+        let (fixtureRegistry, connection) = fixture(operation: .read)
+        var registry = fixtureRegistry
+        let request = PermitRequest(connection: connection.alias, operation: .read, purpose: "fixture")
+        XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .allowed)
+        XCTAssertEqual(registry.decision(for: request, at: registry.grants[0].expiresAt) { _ in true }, .noGrant)
+        XCTAssertEqual(registry.decision(for: request, at: now.addingTimeInterval(-90)) { _ in true }, .noGrant)
+
+        registry.connections[0].paused = true
+        XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .paused)
+        registry.connections[0].paused = false
+
+        registry.grants[0].revokedAt = now
+        XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .noGrant)
+        registry.grants[0].revokedAt = nil
+
+        registry.connections[0].targetRevision = UUID()
+        XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .noGrant)
+    }
+
+    func testAPIMatchesMethodAndPathExactly() {
+        let (registry, connection) = fixture(operation: .get, route: "/sample")
+        var request = PermitRequest(connection: connection.alias, operation: .get, route: "/sample",
+                                    purpose: "fixture")
+        XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .allowed)
+        request.route = "/sample/other"
+        XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .noGrant)
+        request.route = "/sample?other=1"
+        XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .invalidRequest)
+        let database = PermitRequest(connection: connection.alias, operation: .read, purpose: "fixture")
+        XCTAssertEqual(registry.decision(for: database, at: now) { _ in true }, .wrongOperation)
+    }
+
+    func testCommandReloadsPrivateStateAndFailsClosed() throws {
+        let temporary = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let file = PermitFile(directory: temporary.appending(path: "permits"))
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let (fixtureRegistry, connection) = fixture(operation: .read)
+        var registry = fixtureRegistry
+        let request = Data("""
+            {"connection":"example","operation":"read","purpose":"fixture"}
+            """.utf8)
+        let credentialExists: (UUID) -> Bool = { $0 == connection.credentialID }
+
+        XCTAssertEqual(PermitCommand.evaluate(request, file: file, now: now, credentialExists: credentialExists),
+                       .unknownConnection)
+        registry = try file.save(registry)
+        XCTAssertEqual(PermitCommand.evaluate(request, file: file, now: now, credentialExists: credentialExists),
+                       .allowed)
+        let staleRegistry = registry
+        registry.grants[0].revokedAt = now
+        registry = try file.save(registry)
+        XCTAssertThrowsError(try file.save(staleRegistry)) { error in
+            guard case PermitStorageError.staleEdit = error else { return XCTFail("Expected stale edit error") }
+        }
+        XCTAssertEqual(PermitCommand.evaluate(request, file: file, now: now, credentialExists: credentialExists),
+                       .noGrant)
+
+        let record = file.directory.appending(path: "registry.json")
+        let modes = try FileManager.default.attributesOfItem(atPath: record.path)
+        XCTAssertEqual(modes[.posixPermissions] as? Int, 0o600)
+        let directoryModes = try FileManager.default.attributesOfItem(atPath: file.directory.path)
+        XCTAssertEqual(directoryModes[.posixPermissions] as? Int, 0o700)
+        try Data("invalid".utf8).write(to: record)
+        XCTAssertEqual(PermitCommand.evaluate(request, file: file, now: now, credentialExists: credentialExists),
+                       .localStateUnavailable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: record.path)
+        XCTAssertThrowsError(try file.save(registry))
+        XCTAssertEqual(PermitCommand.evaluate(request, file: file, now: now, credentialExists: credentialExists),
+                       .localStateUnavailable)
+    }
+
+    func testConnectionRejectsEmbeddedCredentials() {
+        var target = ConnectionTarget(kind: .api, environment: "sample", address: "https://example.invalid",
+                                      resource: "sample", account: "example")
+        XCTAssertTrue(target.isComplete)
+        target.address = "https://example:fixture@example.invalid"
+        XCTAssertFalse(target.isComplete)
+        target.address = "https://example.invalid?token=fixture"
+        XCTAssertFalse(target.isComplete)
+        target.kind = .postgresql
+        target.address = "example.invalid:5432"
+        XCTAssertTrue(target.isComplete)
+        target.address = "postgresql://example:fixture@example.invalid/sample"
+        XCTAssertFalse(target.isComplete)
+    }
+
+    private func fixture(operation: PermitOperation, route: String = "", batch: String = "")
+        -> (PermitRegistry, PermitConnection) {
+        let connection = PermitConnection(alias: "example",
+                                          target: ConnectionTarget(kind: operation.isAPI ? .api : .postgresql,
+                                                                   environment: "sample", address: operation.isAPI ? "https://example.invalid" : "example.invalid",
+                                                                   resource: "sample", account: "example"),
+                                          credentialID: UUID())
+        var registry = PermitRegistry()
+        registry.connections = [connection]
+        registry.grants = [
+            PermitGrant(connectionID: connection.id, targetRevision: connection.targetRevision, operation: operation,
+                        route: route, purpose: "fixture", batch: batch, source: "test",
+                        expiresAt: now.addingTimeInterval(60), grantedAt: now.addingTimeInterval(-60))
+        ]
+        return (registry, connection)
+    }
+}

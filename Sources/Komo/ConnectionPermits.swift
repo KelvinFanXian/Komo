@@ -1,0 +1,315 @@
+import Darwin
+import Foundation
+import Security
+
+enum ConnectionKind: String, CaseIterable, Codable, Identifiable {
+    case postgresql, sqlServer, api
+
+    var id: Self { self }
+
+    var label: String {
+        switch self {
+        case .postgresql: "PostgreSQL"
+        case .sqlServer: "SQL Server"
+        case .api: "API"
+        }
+    }
+}
+
+enum PermitOperation: String, CaseIterable, Codable, Identifiable {
+    case read, write, ddl
+    case get = "GET", head = "HEAD", post = "POST", put = "PUT", patch = "PATCH", delete = "DELETE"
+
+    var id: Self { self }
+
+    var label: String {
+        switch self {
+        case .read: "数据库读"
+        case .write: "数据库写"
+        case .ddl: "DDL"
+        default: rawValue
+        }
+    }
+
+    var isAPI: Bool {
+        switch self {
+        case .read, .write, .ddl: false
+        default: true
+        }
+    }
+
+    var requiresBatch: Bool { self == .write || self == .ddl }
+
+    var supportsBatch: Bool { isAPI || requiresBatch }
+}
+
+struct ConnectionTarget: Codable, Equatable {
+    var kind: ConnectionKind = .postgresql
+    var environment = ""
+    var address = ""
+    var resource = ""
+    var account = ""
+
+    var isComplete: Bool {
+        guard [environment, resource, account].allSatisfy({
+            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }), !address.contains(where: \.isWhitespace) else { return false }
+        let locator = kind == .api ? address : "database://\(address)"
+        guard let parts = URLComponents(string: locator), let host = parts.host, !host.isEmpty,
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil else {
+            return false
+        }
+        if let port = parts.port, !(1...65535).contains(port) { return false }
+        return kind == .api ? ["https", "http"].contains(parts.scheme?.lowercased() ?? "") : parts.path.isEmpty
+    }
+}
+
+struct PermitConnection: Codable, Identifiable {
+    var id = UUID()
+    var alias = ""
+    var target = ConnectionTarget()
+    var targetRevision = UUID()
+    var credentialID: UUID?
+    var paused = false
+
+    var isValid: Bool {
+        !alias.isEmpty && alias.utf8.count <= 64 && alias.utf8.allSatisfy {
+            (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
+        } && target.isComplete
+    }
+}
+
+struct PermitGrant: Codable, Identifiable {
+    var id = UUID()
+    let connectionID: UUID
+    let targetRevision: UUID
+    var operation: PermitOperation
+    var route = ""
+    var purpose = ""
+    var batch = ""
+    var source: String
+    var expiresAt: Date
+    let grantedAt: Date
+    var revokedAt: Date?
+
+    var isValid: Bool {
+        let request = PermitRequest(connection: "", operation: operation, route: route, purpose: purpose, batch: batch)
+        return request.hasValidScope && !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && expiresAt > grantedAt
+    }
+}
+
+struct PermitRequest: Codable {
+    let connection: String
+    let operation: PermitOperation
+    var route: String?
+    let purpose: String
+    var batch: String?
+
+    var hasValidScope: Bool {
+        guard !purpose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        let route = route ?? ""
+        if operation.isAPI {
+            guard route.hasPrefix("/"), !route.hasPrefix("//"),
+                  !route.contains(where: { $0.isWhitespace || $0 == "?" || $0 == "#" }) else { return false }
+        } else if !route.isEmpty {
+            return false
+        }
+        let batch = batch ?? ""
+        if batch.isEmpty { return !operation.requiresBatch }
+        return operation.supportsBatch && !batch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
+enum PermitDecision: String, Codable {
+    case allowed
+    case invalidRequest = "invalid_request"
+    case unknownConnection = "unknown_connection"
+    case paused
+    case wrongOperation = "wrong_operation"
+    case noGrant = "no_valid_grant"
+    case missingCredential = "missing_credential"
+    case localStateUnavailable = "local_state_unavailable"
+}
+
+struct PermitRegistry: Codable {
+    let version: Int
+    var revision: UUID?
+    var connections: [PermitConnection]
+    var grants: [PermitGrant]
+
+    init() {
+        version = 1
+        connections = []
+        grants = []
+    }
+
+    func decision(for request: PermitRequest, at now: Date, credentialExists: (UUID) -> Bool) -> PermitDecision {
+        guard request.hasValidScope else { return .invalidRequest }
+        guard let connection = connections.first(where: { $0.alias == request.connection }) else {
+            return .unknownConnection
+        }
+        guard !connection.paused else { return .paused }
+        guard request.operation.isAPI == (connection.target.kind == .api) else { return .wrongOperation }
+        guard grants.contains(where: {
+            $0.connectionID == connection.id && $0.targetRevision == connection.targetRevision &&
+            $0.operation == request.operation && $0.route == (request.route ?? "") &&
+            $0.purpose == request.purpose && $0.batch == (request.batch ?? "") &&
+            $0.grantedAt <= now && now < $0.expiresAt && $0.revokedAt == nil
+        }) else { return .noGrant }
+        guard let credentialID = connection.credentialID, credentialExists(credentialID) else {
+            return .missingCredential
+        }
+        return .allowed
+    }
+
+    var isValid: Bool {
+        version == 1 &&
+        Set(connections.map(\.id)).count == connections.count &&
+        Set(connections.map(\.alias)).count == connections.count &&
+        Set(grants.map(\.id)).count == grants.count &&
+        connections.allSatisfy(\.isValid) && grants.allSatisfy(\.isValid)
+    }
+}
+
+enum PermitStorageError: LocalizedError {
+    case unsafePermissions, invalidData, writeFailed, staleEdit, keychain(OSStatus)
+
+    var errorDescription: String? {
+        switch self {
+        case .unsafePermissions: "本地许可文件或目录的所有者、类型或权限不符。"
+        case .invalidData: "本地许可记录无效，已暂停读取和修改。"
+        case .writeFailed: "无法保存本地许可记录。"
+        case .staleEdit: "其他窗口已保存许可。请重新打开连接许可窗口后再编辑。"
+        case .keychain(let status): "本机钥匙串操作失败（\(status)）。"
+        }
+    }
+}
+
+struct PermitFile {
+    let directory: URL
+
+    static var local: Self {
+        let support = URL.applicationSupportDirectory
+        return Self(directory: support.appending(path: "Komo", directoryHint: .isDirectory)
+            .appending(path: "ConnectionPermits", directoryHint: .isDirectory))
+    }
+
+    private var file: URL { directory.appending(path: "registry.json", directoryHint: .notDirectory) }
+
+    func load() throws -> PermitRegistry {
+        guard try validate(directory, type: S_IFDIR, mode: 0o700) else { return PermitRegistry() }
+        guard try validate(file, type: S_IFREG, mode: 0o600) else { return PermitRegistry() }
+        let registry = try JSONDecoder().decode(PermitRegistry.self, from: Data(contentsOf: file))
+        guard registry.isValid else { throw PermitStorageError.invalidData }
+        return registry
+    }
+
+    func save(_ registry: PermitRegistry) throws -> PermitRegistry {
+        guard registry.isValid else { throw PermitStorageError.invalidData }
+        let manager = FileManager.default
+        if try !validate(directory, type: S_IFDIR, mode: 0o700) {
+            try manager.createDirectory(at: directory, withIntermediateDirectories: true,
+                                        attributes: [.posixPermissions: 0o700])
+        }
+        guard try validate(directory, type: S_IFDIR, mode: 0o700) else { throw PermitStorageError.unsafePermissions }
+        let descriptor = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard descriptor >= 0 else { throw PermitStorageError.writeFailed }
+        defer { close(descriptor) }
+        guard flock(descriptor, LOCK_EX) == 0 else { throw PermitStorageError.writeFailed }
+        guard try load().revision == registry.revision else { throw PermitStorageError.staleEdit }
+
+        var backupDirectory = directory
+        var attributes = URLResourceValues()
+        attributes.isExcludedFromBackup = true
+        try backupDirectory.setResourceValues(attributes)
+        var saved = registry
+        saved.revision = UUID()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(saved)
+        let temporary = directory.appending(path: UUID().uuidString)
+        defer { try? manager.removeItem(at: temporary) }
+        guard manager.createFile(atPath: temporary.path, contents: data, attributes: [.posixPermissions: 0o600]),
+              try validate(temporary, type: S_IFREG, mode: 0o600),
+              rename(temporary.path, file.path) == 0 else { throw PermitStorageError.writeFailed }
+        return saved
+    }
+
+    private func validate(_ url: URL, type: mode_t, mode: mode_t) throws -> Bool {
+        var info = stat()
+        if lstat(url.path, &info) != 0 {
+            if errno == ENOENT { return false }
+            throw PermitStorageError.unsafePermissions
+        }
+        guard info.st_uid == geteuid(),
+              info.st_mode & S_IFMT == type,
+              info.st_mode & 0o777 == mode else { throw PermitStorageError.unsafePermissions }
+        return true
+    }
+}
+
+enum PermitKeychain {
+    private static func query(_ id: UUID) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "com.kelvin.kmonitor.connection-permit",
+            kSecAttrAccount as String: id.uuidString,
+            kSecAttrSynchronizable as String: false
+        ]
+    }
+
+    static func insert(_ secret: String, id: UUID) throws {
+        var attributes = query(id)
+        attributes[kSecValueData as String] = Data(secret.utf8)
+        let status = SecItemAdd(attributes as CFDictionary, nil)
+        guard status == errSecSuccess else { throw PermitStorageError.keychain(status) }
+    }
+
+    static func exists(_ id: UUID) -> Bool {
+        var attributes = query(id)
+        attributes[kSecReturnAttributes as String] = true
+        var result: CFTypeRef?
+        return SecItemCopyMatching(attributes as CFDictionary, &result) == errSecSuccess
+    }
+
+    static func remove(_ id: UUID) throws {
+        let status = SecItemDelete(query(id) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw PermitStorageError.keychain(status)
+        }
+    }
+}
+
+enum PermitCommand {
+    static func evaluate(_ input: Data, file: PermitFile = .local, now: Date = Date(),
+                         credentialExists: (UUID) -> Bool = PermitKeychain.exists) -> PermitDecision {
+        guard let request = try? JSONDecoder().decode(PermitRequest.self, from: input) else { return .invalidRequest }
+        guard let registry = try? file.load() else { return .localStateUnavailable }
+        return registry.decision(for: request, at: now, credentialExists: credentialExists)
+    }
+
+    static func run(arguments: ArraySlice<String>) -> Int32 {
+        guard Array(arguments) == ["check"] else {
+            FileHandle.standardError.write(Data("用法：Komo permit check < 请求.json\n".utf8))
+            return 64
+        }
+        let decision = evaluate(readRequest())
+        let allowed = decision == .allowed
+        print("{\"allowed\":\(allowed),\"decision\":\"\(decision.rawValue)\"}")
+        return allowed ? 0 : 1
+    }
+
+    private static func readRequest() -> Data {
+        let limit = 16_384
+        var input = Data()
+        do {
+            while let chunk = try FileHandle.standardInput.read(upToCount: limit + 1 - input.count), !chunk.isEmpty {
+                input.append(chunk)
+                if input.count > limit { return Data() }
+            }
+            return input
+        } catch {
+            return Data()
+        }
+    }
+}

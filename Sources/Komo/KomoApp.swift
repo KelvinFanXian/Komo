@@ -1,3 +1,4 @@
+import Darwin
 import SwiftUI
 
 private struct SearchFieldFocusKey: FocusedValueKey {
@@ -24,6 +25,17 @@ private struct SearchCommands: Commands {
 }
 
 @main
+enum KomoEntry {
+    @MainActor
+    static func main() {
+        let arguments = CommandLine.arguments.dropFirst()
+        if arguments.first == "permit" {
+            exit(PermitCommand.run(arguments: arguments.dropFirst()))
+        }
+        KomoApp.main()
+    }
+}
+
 struct KomoApp: App {
     @StateObject private var store = MonitorStore()
 
@@ -41,6 +53,13 @@ struct KomoApp: App {
                     .keyboardShortcut("r", modifiers: .command)
             }
         }
+
+        Window("连接许可", id: "connection-permits") {
+            ConnectionPermitView()
+                .frame(minWidth: 690, minHeight: 470)
+        }
+        .defaultSize(width: 780, height: 570)
+        .defaultLaunchBehavior(.suppressed)
 
         MenuBarExtra("Komo", systemImage: "eye") {
             MenuPanelView()

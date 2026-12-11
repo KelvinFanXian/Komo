@@ -109,6 +109,7 @@ private struct SearchFieldFrameReader: NSViewRepresentable {
 }
 
 struct DashboardView: View {
+    @Environment(\.openWindow) private var openWindow
     @EnvironmentObject private var store: MonitorStore
     @State private var search = ""
     @State private var searchFrame: CGRect = .zero
@@ -228,6 +229,10 @@ struct DashboardView: View {
 
     private var header: some View {
         HStack {
+            Button("连接许可", systemImage: "lock.shield") {
+                openWindow(id: "connection-permits")
+            }
+            .controlSize(.small)
             Spacer()
             TextField("搜索分支、目录或端口", text: $search)
                 .textFieldStyle(.roundedBorder)

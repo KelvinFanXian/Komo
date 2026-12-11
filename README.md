@@ -61,6 +61,23 @@ open /Applications/Komo.app
 
 如果某进程被父进程或进程管理器自动重启，它会在刷新后重新出现。Komo 不会根据年龄自动停止疑似重复进程，也不会自动强制杀进程。未监听端口不代表进程无用；端口监听也不代表业务接口健康。
 
+## 本机连接许可
+
+在 Komo 主窗口点击「连接许可」，新增连接并在本机钥匙串登记凭据。每项授权单独配置操作、用途、来源和有效期。数据库读、写和 DDL 分开授权，API 按 HTTP 方法和路径授权。数据库写入和 DDL 必须指定批次，API 授权也可限定批次。撤销授权、暂停连接或更改目标后，下一次查询会按最新状态判断。
+
+连接地址、账号和授权记录保存在本机用户的 Application Support（目录权限 0700，记录权限 0600），凭据存入不启用同步的本机钥匙串。连接和授权记录由你在应用内登记。
+
+Agent 在本机以 JSON 标准输入调用应用的 `Contents/MacOS/Komo` 可执行文件。以下是示例请求：
+
+```bash
+printf '%s' '{"connection":"example","operation":"read","purpose":"fixture"}' \
+  | /Applications/Komo.app/Contents/MacOS/Komo permit check
+```
+
+写入或 DDL 需要提供 `batch`，API 需要提供 `route` 并以 HTTP 方法作为 `operation`。退出码 0 表示当前允许，1 表示拒绝，64 表示命令用法错误。标准输出只包含 `allowed` 和 `decision`，供本机工具判断。
+
+首版提供本机许可检查，数据库和 API 执行适配器需另行接入。对同一 macOS 账号下可直接访问目标的进程，许可检查属于调用方接入约定。接入实际执行时应由本机执行器在执行前调用同一判定，并限制 Agent 的直连权限。
+
 ## 文档
 
 - [首版规划](docs/PLAN.md)
