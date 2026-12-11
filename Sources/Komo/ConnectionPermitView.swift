@@ -604,7 +604,7 @@ struct ConnectionPermitView: View {
             if !history.isEmpty {
                 DisclosureGroup("授权历史") {
                     VStack(alignment: .leading, spacing: 6) {
-                        ForEach(history) { grant in
+                        ForEach(history.prefix(7)) { grant in
                             historyRow(grant, for: connection, now: now)
                         }
                     }
