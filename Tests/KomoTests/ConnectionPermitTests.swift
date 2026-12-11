@@ -141,6 +141,90 @@ final class ConnectionPermitTests: XCTestCase {
         XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .noGrant)
     }
 
+    func testPauseScopesComposeAndResumingKeepsExistingGrants() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = PermitFile(directory: directory)
+        let (dbRegistry, database) = fixture(operation: .read)
+        let (apiRegistry, apiFixture) = fixture(operation: .get, route: "/sample")
+        var api = apiFixture
+        api.alias = "sample-api"
+        var registry = dbRegistry
+        registry.connections.append(api)
+        registry.grants.append(contentsOf: apiRegistry.grants)
+        let read = PermitRequest(connection: database.alias, operation: .read, purpose: "fixture")
+        let get = PermitRequest(connection: api.alias, operation: .get, route: "/sample", purpose: "fixture")
+
+        func verify(_ databaseDecision: PermitDecision, _ apiDecision: PermitDecision) {
+            XCTAssertEqual(registry.decision(for: read, at: now) { _ in true }, databaseDecision)
+            XCTAssertEqual(registry.decision(for: get, at: now) { _ in true }, apiDecision)
+        }
+        verify(.allowed, .allowed)
+
+        registry.setPaused(true, for: .database)
+        verify(.paused, .allowed)
+        registry.connections[1].paused = true
+        registry.setAllPaused(true)
+        registry = try file.save(registry)
+        registry = try file.load()
+        verify(.paused, .paused)
+        XCTAssertEqual(registry.pauseScope(for: registry.connections[0]), .all)
+
+        registry.setAllPaused(false)
+        verify(.paused, .paused)
+        XCTAssertEqual(registry.pauseScope(for: registry.connections[0]), .group)
+        XCTAssertEqual(registry.pauseScope(for: registry.connections[1]), .connection)
+        registry.setPaused(false, for: .database)
+        verify(.allowed, .paused)
+        registry.connections[1].paused = false
+        verify(.allowed, .allowed)
+        XCTAssertEqual(registry.decision(for: read, at: now.addingTimeInterval(120)) { _ in true }, .noGrant)
+    }
+
+    func testRevokingSelectedGrantsPreservesOtherConnectionsAndPreviousRevocation() {
+        let (fixtureRegistry, database) = fixture(operation: .read)
+        let (otherRegistry, other) = fixture(operation: .read)
+        var registry = fixtureRegistry
+        let first = registry.grants[0]
+        let second = PermitGrant(connectionID: database.id, targetRevision: database.targetRevision, operation: .read,
+                                 purpose: "second", source: "test", expiresAt: first.expiresAt, grantedAt: first.grantedAt)
+        registry.grants += [second, otherRegistry.grants[0]]
+
+        XCTAssertTrue(registry.revoke([first.id], for: database, at: now))
+        XCTAssertEqual(registry.grants[0].revokedAt, now)
+        XCTAssertNil(registry.grants[1].revokedAt)
+        XCTAssertTrue(registry.revoke(Set(registry.grants.map(\.id)), for: database, at: now.addingTimeInterval(1)))
+        XCTAssertEqual(registry.grants[0].revokedAt, now)
+        XCTAssertNotNil(registry.grants[1].revokedAt)
+        XCTAssertNil(registry.grants.first { $0.connectionID == other.id }?.revokedAt)
+        XCTAssertFalse(registry.revoke([second.id], for: database, at: now))
+    }
+
+    func testLoadsLegacyRegistryAndPersistsNewPauseState() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let manager = FileManager.default
+        try manager.createDirectory(at: directory, withIntermediateDirectories: false,
+                                    attributes: [.posixPermissions: 0o700])
+        let file = PermitFile(directory: directory)
+        let (fixtureRegistry, connection) = fixture(operation: .read)
+        let encoded = try JSONEncoder().encode(fixtureRegistry)
+        var versionOne = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        versionOne["version"] = 1
+        XCTAssertTrue(manager.createFile(atPath: directory.appending(path: "registry.json").path,
+                                         contents: try JSONSerialization.data(withJSONObject: versionOne),
+                                         attributes: [.posixPermissions: 0o600]))
+
+        var registry = try file.load()
+        XCTAssertNil(registry.pauseScope(for: connection))
+        registry.setAllPaused(true)
+        _ = try file.save(registry)
+        registry = try file.load()
+        XCTAssertEqual(registry.version, 2)
+        XCTAssertEqual(registry.pauseScope(for: connection), .all)
+        XCTAssertEqual(registry.grants.map(\.id), fixtureRegistry.grants.map(\.id))
+    }
+
     private func fixture(operation: PermitOperation, route: String = "", batch: String = "")
         -> (PermitRegistry, PermitConnection) {
         let connection = PermitConnection(alias: "example",

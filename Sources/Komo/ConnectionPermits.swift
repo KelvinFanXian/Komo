@@ -16,6 +16,32 @@ enum ConnectionKind: String, CaseIterable, Codable, Identifiable {
     }
 }
 
+enum PermitGroup: String, CaseIterable, Codable, Identifiable {
+    case database, api
+
+    var id: Self { self }
+
+    init(kind: ConnectionKind) {
+        self = kind == .api ? .api : .database
+    }
+
+    var title: String {
+        switch self {
+        case .database: "数据库"
+        case .api: "API"
+        }
+    }
+}
+
+enum PermitPauseScope {
+    case all, group, connection
+}
+
+private struct PermitPauseSettings: Codable {
+    var all = false
+    var groups: Set<PermitGroup> = []
+}
+
 enum PermitOperation: String, CaseIterable, Codable, Identifiable {
     case read, write, ddl
     case get = "GET", head = "HEAD", post = "POST", put = "PUT", patch = "PATCH", delete = "DELETE"
@@ -83,6 +109,8 @@ struct PermitConnection: Codable, Identifiable {
     var paused = false
     var importedAuthorization: ImportedAuthorization?
 
+    var group: PermitGroup { PermitGroup(kind: target.kind) }
+
     var isValid: Bool {
         !alias.isEmpty && alias.utf8.count <= 64 && alias.utf8.allSatisfy {
             (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
@@ -102,6 +130,11 @@ struct PermitGrant: Codable, Identifiable {
     var expiresAt: Date
     let grantedAt: Date
     var revokedAt: Date?
+
+    func isCurrent(for connection: PermitConnection, at date: Date) -> Bool {
+        connectionID == connection.id && targetRevision == connection.targetRevision &&
+        grantedAt <= date && date < expiresAt && revokedAt == nil
+    }
 
     var isValid: Bool {
         let request = PermitRequest(connection: "", operation: operation, route: route, purpose: purpose, batch: batch)
@@ -144,15 +177,51 @@ enum PermitDecision: String, Codable {
 }
 
 struct PermitRegistry: Codable {
-    let version: Int
+    fileprivate static let currentVersion = 2
+    fileprivate(set) var version = Self.currentVersion
     var revision: UUID?
-    var connections: [PermitConnection]
-    var grants: [PermitGrant]
+    var connections: [PermitConnection] = []
+    var grants: [PermitGrant] = []
+    private var pauseSettings: PermitPauseSettings?
 
-    init() {
-        version = 1
-        connections = []
-        grants = []
+    var allPaused: Bool { pauseSettings?.all ?? false }
+
+    func isPaused(_ group: PermitGroup) -> Bool {
+        pauseSettings?.groups.contains(group) ?? false
+    }
+
+    mutating func setAllPaused(_ paused: Bool) {
+        var settings = pauseSettings ?? PermitPauseSettings()
+        settings.all = paused
+        pauseSettings = settings
+    }
+
+    mutating func setPaused(_ paused: Bool, for group: PermitGroup) {
+        var settings = pauseSettings ?? PermitPauseSettings()
+        if paused {
+            settings.groups.insert(group)
+        } else {
+            settings.groups.remove(group)
+        }
+        pauseSettings = settings
+    }
+
+    func pauseScope(for connection: PermitConnection) -> PermitPauseScope? {
+        if allPaused { return .all }
+        if isPaused(connection.group) { return .group }
+        return connection.paused ? .connection : nil
+    }
+
+    @discardableResult
+    mutating func revoke(_ grantIDs: Set<UUID>, for connection: PermitConnection, at date: Date) -> Bool {
+        var revoked = false
+        for index in grants.indices where grantIDs.contains(grants[index].id) {
+            if grants[index].isCurrent(for: connection, at: date) {
+                grants[index].revokedAt = date
+                revoked = true
+            }
+        }
+        return revoked
     }
 
     func decision(for request: PermitRequest, at now: Date, credentialExists: (UUID) -> Bool) -> PermitDecision {
@@ -160,14 +229,12 @@ struct PermitRegistry: Codable {
         guard let connection = connections.first(where: { $0.alias == request.connection }) else {
             return .unknownConnection
         }
-        guard !connection.paused else { return .paused }
+        guard pauseScope(for: connection) == nil else { return .paused }
         guard connection.target.isComplete else { return .incompleteTarget }
         guard request.operation.isAPI == (connection.target.kind == .api) else { return .wrongOperation }
         guard grants.contains(where: {
-            $0.connectionID == connection.id && $0.targetRevision == connection.targetRevision &&
-            $0.operation == request.operation && $0.route == (request.route ?? "") &&
-            $0.purpose == request.purpose && $0.batch == (request.batch ?? "") &&
-            $0.grantedAt <= now && now < $0.expiresAt && $0.revokedAt == nil
+            $0.isCurrent(for: connection, at: now) && $0.operation == request.operation &&
+            $0.route == (request.route ?? "") && $0.purpose == request.purpose && $0.batch == (request.batch ?? "")
         }) else { return .noGrant }
         guard let credentialID = connection.credentialID, credentialExists(credentialID) else {
             return .missingCredential
@@ -176,7 +243,7 @@ struct PermitRegistry: Codable {
     }
 
     var isValid: Bool {
-        version == 1 &&
+        (1...Self.currentVersion).contains(version) &&
         Set(connections.map(\.id)).count == connections.count &&
         Set(connections.map(\.alias)).count == connections.count &&
         Set(grants.map(\.id)).count == grants.count &&
@@ -236,6 +303,7 @@ struct PermitFile {
         attributes.isExcludedFromBackup = true
         try backupDirectory.setResourceValues(attributes)
         var saved = registry
+        saved.version = PermitRegistry.currentVersion
         saved.revision = UUID()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

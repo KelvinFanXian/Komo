@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-private enum Palette {
+enum Palette {
     static let ink = Color(red: 0.12, green: 0.13, blue: 0.27)
     static let indigo = Color(red: 0.31, green: 0.25, blue: 0.55)
     static let teal = Color(red: 0.05, green: 0.58, blue: 0.61)
@@ -53,7 +53,7 @@ private struct RuntimeLogo: View {
     }
 }
 
-private struct ActionIconButton: View {
+struct ActionIconButton: View {
     let title: String
     let symbol: String
     var tint: Color = Palette.indigo
