@@ -77,12 +77,13 @@ struct ConnectionPermitView: View {
 
         return Form {
             Section("连接") {
+                LabeledContent("连接代号", value: connection.alias)
                 LabeledContent("类型", value: connection.target.kind.label)
-                LabeledContent("目标环境", value: connection.target.environment)
-                LabeledContent("访问地址", value: connection.target.address)
+                LabeledContent("目标环境", value: registeredValue(connection.target.environment))
+                LabeledContent("访问地址", value: registeredValue(connection.target.address))
                 LabeledContent(connection.target.kind == .api ? "账套或服务" : "数据库",
-                               value: connection.target.resource)
-                LabeledContent("账号", value: connection.target.account)
+                               value: registeredValue(connection.target.resource))
+                LabeledContent("账号", value: registeredValue(connection.target.account))
                 LabeledContent("钥匙串凭据", value: hasCredential ? "已登记" : "待登记")
                 Toggle("暂停此连接", isOn: Binding(
                     get: { connection.paused },
@@ -96,10 +97,26 @@ struct ConnectionPermitView: View {
                 ))
                 Button("编辑连接和凭据") { editor = .connection(connection) }
             }
-            Section("授权记录") {
+            if let imported = connection.importedAuthorization {
+                Section("原授权记录") {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(imported.title).font(.headline)
+                        ForEach(imported.fields, id: \.label) { field in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(field.label).font(.caption).foregroundStyle(.secondary)
+                                Text(field.value).textSelection(.enabled)
+                            }
+                        }
+                    }
+                }
+            }
+            Section("Komo 执行许可") {
                 Button("新增授权", systemImage: "plus") { editor = .grant(connection) }
-                if grants.isEmpty {
-                    Text("尚无授权").foregroundStyle(.secondary)
+                    .disabled(!connection.target.isComplete)
+                if !connection.target.isComplete {
+                    Text("补全连接信息后可新增授权。").foregroundStyle(.secondary)
+                } else if grants.isEmpty {
+                    Text("尚无执行许可").foregroundStyle(.secondary)
                 }
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     ForEach(grants) { grant in
@@ -109,8 +126,11 @@ struct ConnectionPermitView: View {
             }
         }
         .formStyle(.grouped)
-        .navigationTitle(connection.alias)
         .disabled(!canEdit)
+    }
+
+    private func registeredValue(_ value: String) -> String {
+        value.isEmpty ? "待登记" : value
     }
 
     private func grantRow(_ grant: PermitGrant, for connection: PermitConnection,
@@ -259,7 +279,7 @@ private struct ConnectionPermitEditor: View {
             }
             Section("本机钥匙串") {
                 SecureField("新凭据", text: $secret, prompt: Text("密码或令牌"))
-                    .disabled(removeCredential)
+                    .disabled(removeCredential || !draft.target.isComplete)
                 if original.credentialID != nil {
                     Toggle("移除已登记凭据", isOn: $removeCredential)
                         .disabled(!secret.isEmpty)
@@ -279,7 +299,7 @@ private struct ConnectionPermitEditor: View {
                     if onSave(draft, secret, removeCredential) { dismiss() }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(!draft.isValid)
+                .disabled(!draft.isValid || !draft.target.isComplete)
             }
         }
         .formStyle(.grouped)

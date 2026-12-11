@@ -13,13 +13,14 @@ extension FocusedValues {
 }
 
 private struct SearchCommands: Commands {
+    let isServiceSelected: Bool
     @FocusedValue(\.focusSearchField) private var focusSearchField
 
     var body: some Commands {
         CommandGroup(after: .toolbar) {
             Button("搜索服务") { focusSearchField?() }
                 .keyboardShortcut("f", modifiers: .command)
-                .disabled(focusSearchField == nil)
+                .disabled(!isServiceSelected || focusSearchField == nil)
         }
     }
 }
@@ -36,33 +37,52 @@ enum KomoEntry {
     }
 }
 
+enum MonitorModule: Hashable {
+    case services, permissions
+
+    var title: String {
+        switch self {
+        case .services: "开发服务"
+        case .permissions: "连接许可"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .services: "terminal"
+        case .permissions: "lock.shield"
+        }
+    }
+}
+
 struct KomoApp: App {
     @StateObject private var store = MonitorStore()
+    @State private var module: MonitorModule = .services
 
     var body: some Scene {
-        Window("Komo", id: "main") {
-            DashboardView()
-                .environmentObject(store)
-                .frame(minWidth: 760, minHeight: 540)
+        Window("Komo · Agent 开发监控", id: "main") {
+            TabView(selection: $module) {
+                Tab(MonitorModule.services.title, systemImage: MonitorModule.services.symbol, value: .services) {
+                    DashboardView()
+                }
+                Tab(MonitorModule.permissions.title, systemImage: MonitorModule.permissions.symbol, value: .permissions) {
+                    ConnectionPermitView()
+                }
+            }
+            .environmentObject(store)
+            .frame(minWidth: 760, minHeight: 540)
         }
         .defaultSize(width: 980, height: 690)
         .commands {
-            SearchCommands()
+            SearchCommands(isServiceSelected: module == .services)
             CommandGroup(after: .toolbar) {
                 Button("刷新服务") { Task { await store.refresh() } }
                     .keyboardShortcut("r", modifiers: .command)
             }
         }
 
-        Window("连接许可", id: "connection-permits") {
-            ConnectionPermitView()
-                .frame(minWidth: 690, minHeight: 470)
-        }
-        .defaultSize(width: 780, height: 570)
-        .defaultLaunchBehavior(.suppressed)
-
         MenuBarExtra("Komo", systemImage: "eye") {
-            MenuPanelView()
+            MenuPanelView(module: $module)
                 .environmentObject(store)
         }
         .menuBarExtraStyle(.window)

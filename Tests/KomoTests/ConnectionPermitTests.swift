@@ -112,6 +112,35 @@ final class ConnectionPermitTests: XCTestCase {
         XCTAssertFalse(target.isComplete)
     }
 
+    func testImportsIncompleteRecordWithoutGrantingExecution() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = PermitFile(directory: directory)
+        var connection = PermitConnection(alias: "example", target: ConnectionTarget(kind: .api, environment: "sample"))
+        let history = ImportedAuthorization(title: "Example", fields: [.init(label: "授权期限", value: "原批次")])
+        XCTAssertFalse(connection.isValid)
+        connection.importedAuthorization = history
+        XCTAssertTrue(connection.isValid)
+        connection.credentialID = UUID()
+        XCTAssertFalse(connection.isValid)
+        connection.credentialID = nil
+
+        var registry = PermitRegistry()
+        registry.connections = [connection]
+        _ = try file.save(registry)
+        registry = try file.load()
+        XCTAssertEqual(registry.connections.first?.importedAuthorization, history)
+
+        let request = PermitRequest(connection: "example", operation: .get, route: "/sample", purpose: "fixture")
+        XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .incompleteTarget)
+
+        registry.connections[0].target.address = "https://example.invalid"
+        registry.connections[0].target.resource = "sample"
+        registry.connections[0].target.account = "example"
+        registry.connections[0].credentialID = UUID()
+        XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .noGrant)
+    }
+
     private func fixture(operation: PermitOperation, route: String = "", batch: String = "")
         -> (PermitRegistry, PermitConnection) {
         let connection = PermitConnection(alias: "example",

@@ -64,6 +64,16 @@ struct ConnectionTarget: Codable, Equatable {
     }
 }
 
+struct ImportedAuthorization: Codable, Equatable {
+    struct Field: Codable, Equatable {
+        let label: String
+        let value: String
+    }
+
+    let title: String
+    let fields: [Field]
+}
+
 struct PermitConnection: Codable, Identifiable {
     var id = UUID()
     var alias = ""
@@ -71,11 +81,12 @@ struct PermitConnection: Codable, Identifiable {
     var targetRevision = UUID()
     var credentialID: UUID?
     var paused = false
+    var importedAuthorization: ImportedAuthorization?
 
     var isValid: Bool {
         !alias.isEmpty && alias.utf8.count <= 64 && alias.utf8.allSatisfy {
             (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
-        } && target.isComplete
+        } && (target.isComplete || (importedAuthorization != nil && credentialID == nil))
     }
 }
 
@@ -125,6 +136,7 @@ enum PermitDecision: String, Codable {
     case invalidRequest = "invalid_request"
     case unknownConnection = "unknown_connection"
     case paused
+    case incompleteTarget = "incomplete_target"
     case wrongOperation = "wrong_operation"
     case noGrant = "no_valid_grant"
     case missingCredential = "missing_credential"
@@ -149,6 +161,7 @@ struct PermitRegistry: Codable {
             return .unknownConnection
         }
         guard !connection.paused else { return .paused }
+        guard connection.target.isComplete else { return .incompleteTarget }
         guard request.operation.isAPI == (connection.target.kind == .api) else { return .wrongOperation }
         guard grants.contains(where: {
             $0.connectionID == connection.id && $0.targetRevision == connection.targetRevision &&

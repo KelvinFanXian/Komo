@@ -75,7 +75,7 @@ private struct ActionIconButton: View {
 }
 
 private struct SearchFieldFrameReader: NSViewRepresentable {
-    let onChange: (CGRect) -> Void
+    let onChange: (CGRect, Int) -> Void
 
     func makeNSView(context: Context) -> TrackingView {
         let view = TrackingView()
@@ -89,7 +89,7 @@ private struct SearchFieldFrameReader: NSViewRepresentable {
     }
 
     final class TrackingView: NSView {
-        var onChange: ((CGRect) -> Void)?
+        var onChange: ((CGRect, Int) -> Void)?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -102,17 +102,17 @@ private struct SearchFieldFrameReader: NSViewRepresentable {
         }
 
         func reportFrame() {
-            guard window != nil else { return }
-            onChange?(convert(bounds, to: nil))
+            guard let window else { return }
+            onChange?(convert(bounds, to: nil), window.windowNumber)
         }
     }
 }
 
 struct DashboardView: View {
-    @Environment(\.openWindow) private var openWindow
     @EnvironmentObject private var store: MonitorStore
     @State private var search = ""
     @State private var searchFrame: CGRect = .zero
+    @State private var searchWindowNumber: Int?
     @FocusState private var searchFocused: Bool
     @State private var clickMonitor: Any?
     @State private var collapsedGroups: Set<ServiceGroup> = []
@@ -187,7 +187,7 @@ struct DashboardView: View {
             DispatchQueue.main.async { clearSearchFocus() }
             guard clickMonitor == nil else { return }
             clickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { event in
-                guard let window = event.window, window.title == "Komo" else { return event }
+                guard event.windowNumber == searchWindowNumber else { return event }
                 guard !searchFrame.contains(event.locationInWindow) else { return event }
                 DispatchQueue.main.async { clearSearchFocus() }
                 return event
@@ -224,15 +224,13 @@ struct DashboardView: View {
 
     private func clearSearchFocus() {
         searchFocused = false
-        NSApp.windows.first { $0.title == "Komo" }?.makeFirstResponder(nil)
+        if let searchWindowNumber {
+            NSApp.window(withWindowNumber: searchWindowNumber)?.makeFirstResponder(nil)
+        }
     }
 
     private var header: some View {
         HStack {
-            Button("连接许可", systemImage: "lock.shield") {
-                openWindow(id: "connection-permits")
-            }
-            .controlSize(.small)
             Spacer()
             TextField("搜索分支、目录或端口", text: $search)
                 .textFieldStyle(.roundedBorder)
@@ -256,8 +254,9 @@ struct DashboardView: View {
                 }
                 .focused($searchFocused)
                 .onExitCommand { clearSearchFocus() }
-                .background(SearchFieldFrameReader { frame in
+                .background(SearchFieldFrameReader { frame, windowNumber in
                     if searchFrame != frame { searchFrame = frame }
+                    if searchWindowNumber != windowNumber { searchWindowNumber = windowNumber }
                 })
         }
         .padding(.horizontal, 26)
@@ -447,6 +446,7 @@ struct DashboardView: View {
 struct MenuPanelView: View {
     @EnvironmentObject private var store: MonitorStore
     @Environment(\.openWindow) private var openWindow
+    @Binding var module: MonitorModule
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -469,10 +469,9 @@ struct MenuPanelView: View {
             }
             Divider()
             HStack {
-                ActionIconButton(title: "打开服务面板", symbol: "rectangle.on.rectangle") {
-                    openWindow(id: "main")
-                }
-                ActionIconButton(title: "立即刷新", symbol: "arrow.clockwise") {
+                moduleButton(.services)
+                moduleButton(.permissions)
+                ActionIconButton(title: "立即刷新服务", symbol: "arrow.clockwise") {
                     Task { await store.refresh() }
                 }
             }
@@ -480,5 +479,13 @@ struct MenuPanelView: View {
         .padding(16)
         .frame(width: 260)
         .task { store.startPolling() }
+    }
+
+    private func moduleButton(_ destination: MonitorModule) -> some View {
+        Button(destination.title, systemImage: destination.symbol) {
+            module = destination
+            openWindow(id: "main")
+        }
+        .controlSize(.small)
     }
 }
