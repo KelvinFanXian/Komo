@@ -7,8 +7,8 @@ final class ConnectionPermitTests: XCTestCase {
 
     func testChecksBatchScopeAndCredentialBeforeAllowingWrite() {
         let (registry, connection) = fixture(operation: .write, batch: "sample-01")
-        let request = PermitRequest(connection: connection.alias, operation: .write,
-                                    purpose: "fixture", batch: "sample-01")
+        let request = registry.grants[0].request(for: connection.alias)
+        XCTAssertEqual(request.batch, "sample-01")
         XCTAssertEqual(registry.decision(for: request, at: now) { $0 == connection.credentialID }, .allowed)
         XCTAssertEqual(registry.decision(for: request, at: now) { _ in false }, .missingCredential)
 

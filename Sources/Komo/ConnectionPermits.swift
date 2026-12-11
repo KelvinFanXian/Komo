@@ -162,9 +162,14 @@ struct PermitGrant: Codable, Identifiable {
         grantedAt <= date && date < expiresAt && revokedAt == nil
     }
 
+    func request(for alias: String) -> PermitRequest {
+        PermitRequest(connection: alias, operation: operation, route: route.isEmpty ? nil : route,
+                      purpose: purpose, batch: batch.isEmpty ? nil : batch)
+    }
+
     var isValid: Bool {
-        let request = PermitRequest(connection: "", operation: operation, route: route, purpose: purpose, batch: batch)
-        return request.hasValidScope && !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && expiresAt > grantedAt
+        request(for: "").hasValidScope && !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && expiresAt > grantedAt
     }
 }
 

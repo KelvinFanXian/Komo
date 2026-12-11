@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 private enum ConnectionVisualStatus {
@@ -507,6 +508,11 @@ struct ConnectionPermitView: View {
                     Text(grantSummary(grant)).foregroundStyle(.secondary)
                         .lineLimit(1)
                     Spacer(minLength: 4)
+                    if !grant.batch.isEmpty {
+                        ActionIconButton(title: "复制许可请求", symbol: "doc.on.doc") {
+                            copyRequest(grant, for: connection)
+                        }
+                    }
                     Button("调整") {
                         editor = .grant(GrantEdit(connection: connection, original: grant))
                     }
@@ -525,8 +531,20 @@ struct ConnectionPermitView: View {
     }
 
     private func grantSummary(_ grant: PermitGrant) -> String {
-        let expiry = "有效至 \(grant.expiresAt.formatted(date: .abbreviated, time: .shortened))"
-        return grant.batch.isEmpty ? expiry : "批次 \(grant.batch) · \(expiry)"
+        "有效至 \(grant.expiresAt.formatted(date: .abbreviated, time: .shortened))"
+    }
+
+    private func copyRequest(_ grant: PermitGrant, for connection: PermitConnection) {
+        let request = grant.request(for: connection.alias)
+        guard let json = try? JSONEncoder().encode(request) else {
+            errorMessage = "无法生成许可请求。"
+            return
+        }
+        let pasteboard = NSPasteboard.general
+        pasteboard.prepareForNewContents(with: .currentHostOnly)
+        if !pasteboard.setString(String(decoding: json, as: UTF8.self), forType: .string) {
+            errorMessage = "无法复制许可请求。"
+        }
     }
 
     private func connectionDetail(_ connection: PermitConnection, current: [PermitGrant], history: [PermitGrant],
@@ -601,7 +619,6 @@ struct ConnectionPermitView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(grantLabel(grant)).fontWeight(.medium)
                 Text(grant.purpose)
-                if !grant.batch.isEmpty { Text("批次 \(grant.batch)") }
                 Text("授权于 \(grant.grantedAt.formatted()) · \(grant.source)").foregroundStyle(.secondary)
                 Text("有效至 \(grant.expiresAt.formatted())").foregroundStyle(.secondary)
                 if let revokedAt = grant.revokedAt {
@@ -783,7 +800,8 @@ private struct ConnectionGrantEditor: View {
     @State private var operation: PermitOperation
     @State private var route: String
     @State private var purpose: String
-    @State private var batch: String
+    private let originalBatch: String?
+    @State private var draftID = UUID()
     @State private var source: String
     @State private var expiresAt: Date
 
@@ -797,15 +815,16 @@ private struct ConnectionGrantEditor: View {
         _operation = State(initialValue: original?.operation ?? (connection.group == .database ? .read : .get))
         _route = State(initialValue: original?.route ?? "")
         _purpose = State(initialValue: original?.purpose ?? "")
-        _batch = State(initialValue: original?.batch ?? "")
+        originalBatch = original?.batch
         _source = State(initialValue: original?.source ?? "本机手动授权")
         _expiresAt = State(initialValue: original?.expiresAt ?? Date.now.addingTimeInterval(3600))
     }
 
     private var grant: PermitGrant {
-        PermitGrant(connectionID: connection.id, targetRevision: connection.targetRevision, operation: operation,
-                    route: operation.isAPI ? route : "", purpose: purpose, batch: operation.supportsBatch ? batch : "",
-                    source: source, expiresAt: expiresAt, grantedAt: .now)
+        let batch = originalBatch ?? (operation.requiresBatch ? draftID.uuidString : "")
+        return PermitGrant(id: draftID, connectionID: connection.id, targetRevision: connection.targetRevision,
+                           operation: operation, route: operation.isAPI ? route : "", purpose: purpose, batch: batch,
+                           source: source, expiresAt: expiresAt, grantedAt: .now)
     }
 
     var body: some View {
@@ -822,9 +841,6 @@ private struct ConnectionGrantEditor: View {
                     if operation.isAPI { TextField("接口路径", text: $route, prompt: Text("/资源路径")) }
                 }
                 TextField("用途", text: $purpose)
-                if operation.supportsBatch {
-                    TextField(operation.requiresBatch ? "批次编号" : "批次编号（可选）", text: $batch)
-                }
                 TextField("授权来源", text: $source)
                 DatePicker("有效至", selection: $expiresAt)
                 if !isEditing && !connection.isEnabled(grant.capability) {
