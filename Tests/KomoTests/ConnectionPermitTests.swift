@@ -98,7 +98,7 @@ final class ConnectionPermitTests: XCTestCase {
     }
 
     func testConnectionRejectsEmbeddedCredentials() {
-        var target = ConnectionTarget(kind: .api, environment: "sample", address: "https://example.invalid",
+        var target = ConnectionTarget(kind: .api, address: "https://example.invalid",
                                       resource: "sample", account: "example")
         XCTAssertTrue(target.isComplete)
         target.address = "https://example:fixture@example.invalid"
@@ -314,6 +314,25 @@ final class ConnectionPermitTests: XCTestCase {
         XCTAssertEqual(registry.grants.first?.revokedAt, now)
         XCTAssertEqual(registry.decision(for: oldRequest, at: now) { _ in true }, .noGrant)
         XCTAssertEqual(registry.decision(for: newRequest, at: now) { _ in true }, .allowed)
+    }
+
+    func testDisplayNamePersistsWithoutChangingConnectionIdentityOrGrant() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = PermitFile(directory: directory)
+        let (fixtureRegistry, connection) = fixture(operation: .read)
+        var registry = fixtureRegistry
+        XCTAssertEqual(connection.displayTitle, connection.alias)
+        registry.connections[0].importedAuthorization = ImportedAuthorization(title: "原名称", fields: [])
+        XCTAssertEqual(registry.connections[0].displayTitle, "原名称")
+        registry.connections[0].displayName = "  测试库  "
+        _ = try file.save(registry)
+        let updated = try file.load()
+        XCTAssertEqual(updated.connections[0].displayTitle, "测试库")
+        XCTAssertEqual(updated.connections[0].alias, connection.alias)
+        XCTAssertEqual(updated.connections[0].targetRevision, connection.targetRevision)
+        let request = try XCTUnwrap(updated.grants.first).request(for: connection.alias)
+        XCTAssertEqual(updated.decision(for: request, at: now) { _ in true }, .allowed)
     }
 
     private func fixture(operation: PermitOperation, route: String = "", batch: String = "")

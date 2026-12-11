@@ -86,7 +86,7 @@ struct ConnectionTarget: Codable, Equatable {
     var account = ""
 
     var isComplete: Bool {
-        guard [environment, resource, account].allSatisfy({
+        guard [resource, account].allSatisfy({
             !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }), !address.contains(where: \.isWhitespace) else { return false }
         let locator = kind == .api ? address : "database://\(address)"
@@ -112,6 +112,7 @@ struct ImportedAuthorization: Codable, Equatable {
 struct PermitConnection: Codable, Identifiable {
     var id = UUID()
     var alias = ""
+    var displayName: String?
     var target = ConnectionTarget()
     var targetRevision = UUID()
     var credentialID: UUID?
@@ -134,6 +135,11 @@ struct PermitConnection: Codable, Identifiable {
     }
 
     var group: PermitGroup { PermitGroup(kind: target.kind) }
+
+    var displayTitle: String {
+        if let name = displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty { return name }
+        return importedAuthorization?.title ?? alias
+    }
 
     var isValid: Bool {
         !alias.isEmpty && alias.utf8.count <= 64 && alias.utf8.allSatisfy {

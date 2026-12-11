@@ -193,7 +193,7 @@ struct ConnectionPermitView: View {
             }
             .disabled(!canEdit)
             Spacer()
-            TextField("搜索连接、环境或类型", text: $search)
+            TextField("搜索连接、数据库或类型", text: $search)
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 220)
             Button(registry.allPaused ? "取消全局暂停" : "暂停全部许可",
@@ -222,8 +222,8 @@ struct ConnectionPermitView: View {
         } else {
             let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
             let visible = registry.connections.filter { connection in
-                query.isEmpty || [connection.alias, connection.importedAuthorization?.title ?? "",
-                                  connection.target.environment, connection.target.kind.label, connection.group.title]
+                query.isEmpty || [connection.alias, connection.displayTitle, connection.target.resource,
+                                  connection.target.kind.label, connection.group.title]
                     .contains { $0.localizedCaseInsensitiveContains(query) }
             }.sorted { $0.alias.localizedStandardCompare($1.alias) == .orderedAscending }
 
@@ -300,7 +300,6 @@ struct ConnectionPermitView: View {
         let current = grants.filter { $0.isCurrent(for: connection, at: now) }
         let enabled = current.filter { connection.isEnabled($0.capability) }
         let capabilities = Set(enabled.map(\.capability)).sorted(by: capabilityOrder)
-        let subtitle = connectionSubtitle(connection)
         let status: ConnectionVisualStatus
         if let pause = registry.pauseScope(for: connection) { status = .paused(pause) }
         else if !hasCredential { status = .missingCredential }
@@ -310,24 +309,29 @@ struct ConnectionPermitView: View {
             HStack(spacing: 11) {
                 ConnectionTypeIcon(kind: connection.target.kind, status: status)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(connection.importedAuthorization?.title ?? connection.alias)
-                        .font(.headline)
-                        .foregroundStyle(Palette.ink)
-                        .lineLimit(1)
-                    HStack(spacing: 7) {
-                        accountLine(connection)
-                            .layoutPriority(1)
-                        if !subtitle.isEmpty {
-                            Text("·").foregroundStyle(.tertiary).accessibilityHidden(true)
-                            Text(subtitle)
-                                .foregroundStyle(.secondary)
+                    Button {
+                        if expanded { expandedConnections.remove(connection.id) }
+                        else { expandedConnections.insert(connection.id) }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(connection.displayTitle)
+                                .font(.headline)
+                                .foregroundStyle(Palette.ink)
                                 .lineLimit(1)
+                            Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
                         }
+                        .contentShape(Rectangle())
                     }
-                    .font(.caption.monospaced())
+                    .buttonStyle(.plain)
+                    .help(expanded ? "收起连接详情" : "展开连接详情")
+                    .accessibilityLabel(connection.displayTitle)
+                    .accessibilityValue(expanded ? "已展开" : "已收起")
+                    connectionMetadata(connection)
                 }
                 Spacer(minLength: 4)
-                cardActions(connection, hasCredential: hasCredential, expanded: expanded)
+                cardActions(connection, hasCredential: hasCredential)
             }
 
             if !capabilities.isEmpty {
@@ -355,10 +359,48 @@ struct ConnectionPermitView: View {
         }
     }
 
-    private func connectionSubtitle(_ connection: PermitConnection) -> String {
-        let name = connection.importedAuthorization == nil ? "" : connection.alias
-        return [name, connection.target.environment]
-            .filter { !$0.isEmpty }.joined(separator: " · ")
+    private func connectionMetadata(_ connection: PermitConnection) -> some View {
+        let context = connection.displayTitle == connection.alias ? "" : connection.alias
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 7) {
+                primaryMetadata(connection)
+                if !context.isEmpty {
+                    Text("·").foregroundStyle(.tertiary).accessibilityHidden(true)
+                    Text(context).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            .fixedSize(horizontal: true, vertical: false)
+
+            VStack(alignment: .leading, spacing: 3) {
+                primaryMetadata(connection)
+                if !context.isEmpty {
+                    Text(context).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+        }
+        .font(.caption.monospaced())
+    }
+
+    private func primaryMetadata(_ connection: PermitConnection) -> some View {
+        let database = connection.group == .database
+        let resource = connection.target.resource
+        let label = database ? "数据库" : "账套或服务"
+        let description = resource.isEmpty ? "\(label)待登记" : "\(label) \(resource)"
+        return HStack(spacing: 9) {
+            accountLine(connection)
+            if database || !resource.isEmpty {
+                Label {
+                    Text(resource.isEmpty ? "—" : resource)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                } icon: {
+                    Image(systemName: database ? "cylinder" : "square.stack")
+                }
+                .foregroundStyle(resource.isEmpty ? Color.secondary : Palette.ink)
+                .help(description)
+                .accessibilityLabel(description)
+            }
+        }
     }
 
     private func accountLine(_ connection: PermitConnection) -> some View {
@@ -377,20 +419,17 @@ struct ConnectionPermitView: View {
         .accessibilityLabel(description)
     }
 
-    private func cardActions(_ connection: PermitConnection, hasCredential: Bool, expanded: Bool) -> some View {
+    private func cardActions(_ connection: PermitConnection, hasCredential: Bool) -> some View {
         HStack(spacing: 8) {
-            if !connection.target.isComplete {
-                Button("补全资料", systemImage: "pencil") { editor = .connection(connection) }
-            } else if !hasCredential {
-                ActionIconButton(title: "登记凭据", symbol: "key", tint: Palette.amber) {
-                    editor = .connection(connection)
-                }
+            ActionIconButton(title: "编辑连接和凭据", symbol: hasCredential ? "pencil" : "key",
+                             tint: hasCredential ? Palette.indigo : Palette.amber) {
+                editor = .connection(connection)
             }
-            Button("授权", systemImage: "plus") {
+            ActionIconButton(title: "授权", symbol: "checkmark.shield") {
                 editor = .grant(GrantEdit(connection: connection))
             }
             .disabled(!connection.target.isComplete)
-            .help(connection.target.isComplete ? "新增连接权限" : "补全连接资料后可授权")
+            .help(connection.target.isComplete ? "授权" : "补全连接资料后可授权")
             ActionIconButton(title: connection.paused ? "取消连接暂停" : "暂停连接",
                              symbol: connection.paused ? "play.fill" : "pause.fill") {
                 updateRegistry { registry in
@@ -398,10 +437,6 @@ struct ConnectionPermitView: View {
                         registry.connections[index].paused.toggle()
                     }
                 }
-            }
-            ActionIconButton(title: expanded ? "收起连接详情" : "查看连接详情",
-                             symbol: expanded ? "chevron.up" : "chevron.down") {
-                if expanded { expandedConnections.remove(connection.id) } else { expandedConnections.insert(connection.id) }
             }
         }
         .controlSize(.small)
@@ -559,8 +594,6 @@ struct ConnectionPermitView: View {
                     }
                     .controlSize(.small)
                 }
-                Button("编辑连接和凭据", systemImage: "pencil") { editor = .connection(connection) }
-                    .controlSize(.small)
             }
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 5) {
                 detailRow("访问地址", value: connection.target.address)
@@ -576,20 +609,6 @@ struct ConnectionPermitView: View {
                         }
                     }
                     .padding(.top, 6)
-                }
-            }
-            if let imported = connection.importedAuthorization {
-                DisclosureGroup("原授权记录") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(imported.fields, id: \.label) { field in
-                            LabeledContent {
-                                Text(field.value).textSelection(.enabled)
-                            } label: {
-                                Text(field.label).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    .padding(.top, 8)
                 }
             }
         }
@@ -619,7 +638,7 @@ struct ConnectionPermitView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(grantLabel(grant)).fontWeight(.medium)
                 Text(grant.purpose)
-                Text("授权于 \(grant.grantedAt.formatted()) · \(grant.source)").foregroundStyle(.secondary)
+                Text("授权于 \(grant.grantedAt.formatted())").foregroundStyle(.secondary)
                 Text("有效至 \(grant.expiresAt.formatted())").foregroundStyle(.secondary)
                 if let revokedAt = grant.revokedAt {
                     Text("收回于 \(revokedAt.formatted())").foregroundStyle(.secondary)
@@ -743,14 +762,25 @@ private struct ConnectionPermitEditor: View {
         _draft = State(initialValue: connection)
     }
 
+    private var canSave: Bool {
+        guard draft.isValid else { return false }
+        if draft.target.isComplete { return true }
+        return draft.target == original.target && draft.alias == original.alias
+            && draft.displayTitle != original.displayTitle && secret.isEmpty && !removeCredential
+    }
+
     var body: some View {
         Form {
             Section("连接") {
+                let defaultName = original.importedAuthorization?.title ?? original.alias
+                TextField("显示名称", text: Binding(
+                    get: { draft.displayName ?? "" },
+                    set: { draft.displayName = $0 }
+                ), prompt: Text(defaultName.isEmpty ? "例如：测试库" : defaultName))
                 TextField("连接代号", text: $draft.alias, prompt: Text("小写字母、数字、- 或 _"))
                 Picker("类型", selection: $draft.target.kind) {
                     ForEach(ConnectionKind.allCases) { Text($0.label).tag($0) }
                 }
-                TextField("目标环境", text: $draft.target.environment)
                 TextField("访问地址", text: $draft.target.address,
                           prompt: Text(draft.target.kind == .api ? "https://example.invalid" : "主机或主机:端口"))
                 TextField(draft.target.kind == .api ? "账套或服务" : "数据库", text: $draft.target.resource)
@@ -779,10 +809,12 @@ private struct ConnectionPermitEditor: View {
                 }
                 Button("保存") {
                     errorMessage = nil
+                    let name = draft.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    draft.displayName = name.isEmpty ? nil : name
                     if onSave(draft, secret, removeCredential) { dismiss() }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(!draft.isValid || !draft.target.isComplete)
+                .disabled(!canSave)
             }
         }
         .formStyle(.grouped)
@@ -802,7 +834,6 @@ private struct ConnectionGrantEditor: View {
     @State private var purpose: String
     private let originalBatch: String?
     @State private var draftID = UUID()
-    @State private var source: String
     @State private var expiresAt: Date
 
     init(connection: PermitConnection, original: PermitGrant?,
@@ -816,7 +847,6 @@ private struct ConnectionGrantEditor: View {
         _route = State(initialValue: original?.route ?? "")
         _purpose = State(initialValue: original?.purpose ?? "")
         originalBatch = original?.batch
-        _source = State(initialValue: original?.source ?? "本机手动授权")
         _expiresAt = State(initialValue: original?.expiresAt ?? Date.now.addingTimeInterval(3600))
     }
 
@@ -824,7 +854,7 @@ private struct ConnectionGrantEditor: View {
         let batch = originalBatch ?? (operation.requiresBatch ? draftID.uuidString : "")
         return PermitGrant(id: draftID, connectionID: connection.id, targetRevision: connection.targetRevision,
                            operation: operation, route: operation.isAPI ? route : "", purpose: purpose, batch: batch,
-                           source: source, expiresAt: expiresAt, grantedAt: .now)
+                           source: "本机手动授权", expiresAt: expiresAt, grantedAt: .now)
     }
 
     var body: some View {
@@ -841,7 +871,6 @@ private struct ConnectionGrantEditor: View {
                     if operation.isAPI { TextField("接口路径", text: $route, prompt: Text("/资源路径")) }
                 }
                 TextField("用途", text: $purpose)
-                TextField("授权来源", text: $source)
                 DatePicker("有效至", selection: $expiresAt)
                 if !isEditing && !connection.isEnabled(grant.capability) {
                     Text("这项能力此前已停用，保存后只启用本次填写的范围。")
