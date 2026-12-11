@@ -118,7 +118,7 @@ final class ConnectionPermitTests: XCTestCase {
         let file = PermitFile(directory: directory)
         var connection = PermitConnection(alias: "example", target: ConnectionTarget(kind: .api, environment: "sample"))
         let history = ImportedAuthorization(title: "Example", fields: [.init(label: "授权期限", value: "原批次")])
-        XCTAssertFalse(connection.isValid)
+        XCTAssertTrue(connection.isValid)
         connection.importedAuthorization = history
         XCTAssertTrue(connection.isValid)
         connection.credentialID = UUID()
@@ -364,6 +364,45 @@ final class ConnectionPermitTests: XCTestCase {
         XCTAssertEqual(updated.orderedConnections(in: .api).map(\.id), [apiNew.id, apiA.id, apiB.id])
         let grant = try XCTUnwrap(updated.grants.first)
         XCTAssertEqual(updated.decision(for: grant.request(for: existing.alias), at: now) { _ in true }, .allowed)
+    }
+
+    func testAbstractAPIAuthorizationsStoreReadAndWriteWithoutAllowingConcreteCalls() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = PermitFile(directory: directory)
+        let connection = PermitConnection(alias: "example-api", displayName: "Example",
+                                          target: ConnectionTarget(kind: .api))
+        var registry = PermitRegistry()
+        registry.connections = [connection]
+        XCTAssertTrue(connection.canAuthorize)
+        XCTAssertFalse(connection.target.isComplete)
+
+        let read = PermitGrant(connectionID: connection.id, targetRevision: connection.targetRevision,
+                               operation: .apiRead, purpose: "fixture", source: "test",
+                               expiresAt: now.addingTimeInterval(300), grantedAt: now)
+        var write = PermitGrant(connectionID: connection.id, targetRevision: connection.targetRevision,
+                                operation: .apiWrite, purpose: "fixture", source: "test",
+                                expiresAt: now.addingTimeInterval(300), grantedAt: now)
+        XCTAssertTrue(registry.applyGrant(read, replacing: nil, at: now))
+        write.route = "/sample"
+        XCTAssertFalse(registry.applyGrant(write, replacing: nil, at: now))
+        write.route = ""
+        XCTAssertTrue(registry.applyGrant(write, replacing: nil, at: now))
+        _ = try file.save(registry)
+        registry = try file.load()
+
+        let request = read.request(for: connection.alias)
+        let writeRequest = write.request(for: connection.alias)
+        let get = PermitRequest(connection: connection.alias, operation: .get, route: "/sample", purpose: "fixture")
+        XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .apiScopeRequired)
+        XCTAssertEqual(registry.decision(for: writeRequest, at: now) { _ in true }, .apiScopeRequired)
+        XCTAssertEqual(registry.decision(for: get, at: now) { _ in true }, .incompleteTarget)
+
+        registry.connections[0].target = ConnectionTarget(kind: .api, address: "https://example.invalid",
+                                                         resource: "sample", account: "example")
+        registry.connections[0].credentialID = UUID()
+        XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .apiScopeRequired)
+        XCTAssertEqual(registry.decision(for: get, at: now) { _ in true }, .noGrant)
     }
 
     private func fixture(operation: PermitOperation, route: String = "", batch: String = "")

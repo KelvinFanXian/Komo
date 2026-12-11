@@ -44,6 +44,7 @@ private struct PermitPauseSettings: Codable {
 
 enum PermitOperation: String, CaseIterable, Codable, Identifiable {
     case read, write, ddl
+    case apiRead = "api_read", apiWrite = "api_write"
     case get = "GET", head = "HEAD", post = "POST", put = "PUT", patch = "PATCH", delete = "DELETE"
 
     var id: Self { self }
@@ -53,20 +54,25 @@ enum PermitOperation: String, CaseIterable, Codable, Identifiable {
         case .read: "数据库读"
         case .write: "数据库写"
         case .ddl: "DDL"
+        case .apiRead: "读"
+        case .apiWrite: "写"
         default: rawValue
         }
     }
 
-    var isAPI: Bool {
+    var isAPI: Bool { isAbstractAPI || usesHTTPRoute }
+    var isAbstractAPI: Bool { self == .apiRead || self == .apiWrite }
+
+    var usesHTTPRoute: Bool {
         switch self {
-        case .read, .write, .ddl: false
-        default: true
+        case .get, .head, .post, .put, .patch, .delete: true
+        default: false
         }
     }
 
     var requiresBatch: Bool { self == .write || self == .ddl }
 
-    var supportsBatch: Bool { isAPI || requiresBatch }
+    var supportsBatch: Bool { usesHTTPRoute || requiresBatch }
 }
 
 struct PermitCapability: Codable, Hashable, Identifiable {
@@ -135,6 +141,7 @@ struct PermitConnection: Codable, Identifiable {
     }
 
     var group: PermitGroup { PermitGroup(kind: target.kind) }
+    var canAuthorize: Bool { group == .api || target.isComplete }
 
     var displayTitle: String {
         if let name = displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty { return name }
@@ -144,7 +151,7 @@ struct PermitConnection: Codable, Identifiable {
     var isValid: Bool {
         !alias.isEmpty && alias.utf8.count <= 64 && alias.utf8.allSatisfy {
             (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
-        } && (target.isComplete || (importedAuthorization != nil && credentialID == nil))
+        } && (target.isComplete || (credentialID == nil && (group == .api || importedAuthorization != nil)))
     }
 }
 
@@ -189,7 +196,7 @@ struct PermitRequest: Codable {
     var hasValidScope: Bool {
         guard !purpose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         let route = route ?? ""
-        if operation.isAPI {
+        if operation.usesHTTPRoute {
             guard route.hasPrefix("/"), !route.hasPrefix("//"),
                   !route.contains(where: { $0.isWhitespace || $0 == "?" || $0 == "#" }) else { return false }
         } else if !route.isEmpty {
@@ -207,6 +214,7 @@ enum PermitDecision: String, Codable {
     case unknownConnection = "unknown_connection"
     case paused
     case incompleteTarget = "incomplete_target"
+    case apiScopeRequired = "api_scope_required"
     case wrongOperation = "wrong_operation"
     case noGrant = "no_valid_grant"
     case disabledCapability = "capability_disabled"
@@ -288,7 +296,8 @@ struct PermitRegistry: Codable {
                              enablingCapability: Bool = false) -> Bool {
         guard let index = connections.firstIndex(where: { $0.id == grant.connectionID }) else { return false }
         let connection = connections[index]
-        guard connection.target.isComplete, grant.isValid, grant.isCurrent(for: connection, at: date),
+        guard connection.target.isComplete || grant.operation.isAbstractAPI,
+              grant.isValid, grant.isCurrent(for: connection, at: date),
               grant.operation.isAPI == (connection.group == .api),
               !grants.contains(where: { $0.id == grant.id }) else { return false }
         if let previousID, !revoke([previousID], for: connection, at: date) { return false }
@@ -307,7 +316,9 @@ struct PermitRegistry: Codable {
             return .unknownConnection
         }
         guard pauseScope(for: connection) == nil else { return .paused }
-        guard connection.target.isComplete else { return .incompleteTarget }
+        guard connection.target.isComplete || (connection.group == .api && request.operation.isAbstractAPI) else {
+            return .incompleteTarget
+        }
         guard request.operation.isAPI == (connection.target.kind == .api) else { return .wrongOperation }
         let capability = PermitCapability(operation: request.operation, route: request.route ?? "")
         guard grants.contains(where: {
@@ -315,6 +326,7 @@ struct PermitRegistry: Codable {
             $0.purpose == request.purpose && $0.batch == (request.batch ?? "")
         }) else { return .noGrant }
         guard connection.isEnabled(capability) else { return .disabledCapability }
+        if request.operation.isAbstractAPI { return .apiScopeRequired }
         guard let credentialID = connection.credentialID, credentialExists(credentialID) else {
             return .missingCredential
         }
