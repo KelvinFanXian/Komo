@@ -4,6 +4,11 @@
 
 Komo 是 macOS 原生的 Agent 开发监控台。主窗口提供「开发服务」和「连接许可」两个同级模块，可查看 Agent 开发期间的本机服务状态，核对和管理数据库与 API 的访问许可。
 
+## 快速开始
+
+- [安装到当前 Mac](#安装到当前-mac)
+- [配置本机 Agent](docs/AGENT_SETUP.md)，从登记授权到执行第一条只读查询。
+
 ## 监控模块
 
 ### 开发服务
@@ -41,26 +46,9 @@ flowchart LR
 
 连接地址、账号和授权记录保存在本机用户的 Application Support（目录权限 0700，记录权限 0600），凭据存入不启用同步的本机钥匙串。可在应用内登记连接和授权。导入的原授权记录保留在本机，Komo 执行许可由当前授权决定。
 
-Agent 在本机以 JSON 标准输入调用应用的 `Contents/MacOS/Komo` 可执行文件。以下是示例请求：
+Codex 和其他支持本机 STDIO MCP 的 Agent 可通过 Komo 执行 PostgreSQL 只读查询。数据库授权详情可以复制包含连接代号、操作和口令的 JSON，供本机 `permit check` 判断读、写或 DDL 许可。API 抽象读写授权用于登记能力，已有的接口级许可仍按 HTTP 方法和路径校验。
 
-```bash
-printf '%s' '{"connection":"example","operation":"read","purpose":"fixture"}' \
-  | /Applications/Komo.app/Contents/MacOS/Komo permit check
-```
-
-数据库授权详情中的「复制许可请求」会生成包含连接代号、操作和口令的 JSON。请求字段 `purpose` 填写 Komo 登记的口令。API 读写授权用于登记能力。实际调用仍需登记目标和凭据并取得具体接口许可。已有的接口级许可继续以 `route` 和 HTTP 方法校验。退出码 0 表示当前允许，1 表示拒绝，64 表示命令用法错误。标准输出只包含 `allowed` 和 `decision`，供本机工具判断。
-
-#### Codex 本机只读 MCP
-
-安装 Komo 后，使用 `codex mcp add komo -- /Applications/Komo.app/Contents/MacOS/Komo mcp stdio` 注册，或在 Codex 的 MCP 设置中以 STDIO 类型添加同一命令。PostgreSQL 查询需要本机安装 Homebrew 的 `libpq`，可运行 `brew install libpq`。
-
-`database_read` 传入连接代号、Komo 已登记的用途代码及一条 PostgreSQL 查询。Komo 在本机核验当次许可，从本机登记和钥匙串取得连接资料，确认数据库、会话账号和事务只读状态后执行查询。结果最多返回 100 行。每次调用重新读取许可，暂停和撤销会作用于后续调用。目前只有 PostgreSQL 只读查询接入 MCP；SQL Server 查询、数据库写入和具体 API 调用尚未接入执行工具。
-
-示例参数使用下列虚构代号和用途。
-
-```json
-{"connection":"example","purpose":"fixture","sql":"SELECT 1 AS probe"}
-```
+参见 [配置本机 Agent](docs/AGENT_SETUP.md)，按步骤完成注册、编写 Agent 规则、执行第一次查询并验证暂停。
 
 ## 构建
 

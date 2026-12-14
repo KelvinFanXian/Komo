@@ -1,0 +1,94 @@
+# 配置本机 Agent
+
+这份指南以 Codex 为例。完成后，可以让 Agent 通过 Komo 查询已授权的 PostgreSQL。Komo 在本机核验许可、从钥匙串取凭据并执行只读查询。支持本机 STDIO MCP 的其他客户端可以使用同一启动命令。
+
+## 1. 在 Komo 登记连接和授权
+
+1. 将 Komo 安装到「应用程序」目录并打开。选择「连接许可 → 新增连接 → PostgreSQL」。已有连接可以直接打开相应卡片。
+2. 填写「连接代号」「访问地址」「数据库」「账号」，在「本机钥匙串 → 新凭据」填写数据库凭据并保存。下面用 `demo-pg` 作为示例代号，请使用自己的测试库代号。
+3. 在该连接的卡片上点盾牌图标「授权」，将能力设为「数据库读」，口令填 `check`，设置有效期并点「保存授权」。用已有授权时，按登记的口令原样填写。
+4. PostgreSQL 只读工具需要本机的 [Homebrew libpq](https://formulae.brew.sh/formula/libpq)。尚未安装时，在终端运行 `brew install libpq`。
+
+「口令」是 Komo 用来匹配授权的值，对应请求字段 `purpose`。数据库密码只在「本机钥匙串」处输入。连接地址、账号和凭据留在本机。
+
+## 2. 在 Agent 中注册 Komo
+
+Codex 桌面端和终端任选一种，同一台 Mac 的 Codex 客户端共享配置。 [Codex MCP 官方文档](https://learn.chatgpt.com/docs/extend/mcp?surface=app#connect-codex-to-an-mcp-server)
+
+### Codex 桌面端
+
+打开「设置 → MCP 服务器 → 添加服务器」，填写以下内容，保存并重启 Codex。
+
+| 设置项 | 值 |
+| --- | --- |
+| 名称 | `komo` |
+| 类型 | `STDIO` |
+| 命令 | `/Applications/Komo.app/Contents/MacOS/Komo` |
+| 参数 | `mcp`、`stdio`，共两个参数 |
+| 环境变量 | 留空 |
+
+### Codex 终端
+
+```sh
+codex mcp add komo -- /Applications/Komo.app/Contents/MacOS/Komo mcp stdio
+codex mcp get komo
+```
+
+已有 `komo` 时直接运行第二条，核对 `enabled: true`、`transport: stdio` 和启动命令。新开会话后，在输入框输入 `/mcp` 确认已加载 `komo`。
+
+### 其他本机 Agent
+
+在客户端的 MCP 设置中添加 STDIO 服务器，使用上表的命令和两个参数。保存后重新加载会话，确认工具列表里能看到 `database_read`。客户端需要在运行 Komo 的这台 Mac 上启动该进程。
+
+## 3. 让 Agent 默认走 Komo
+
+把下面的规则追加到 Codex 的全局 `~/.codex/AGENTS.md`，或放到需要接入的项目根目录下的 `AGENTS.md`。其他 Agent 可以把规则填到对应的用户或项目指令中。更新后新开会话。 [Codex 指令文件官方文档](https://learn.chatgpt.com/docs/agent-configuration/agents-md)
+
+```markdown
+## 数据库访问
+
+- PostgreSQL 只读查询使用本机 Komo MCP 的 database_read，传入连接代号 connection、口令 purpose 和一条只读 SELECT sql。
+- 用户给出口令时原样传入。未提供口令时先用 check 向 Komo 核验一次。拒绝或不可用时停止并说明原因。
+- 数据库读、写和 DDL 分别授权。其他数据库操作每次执行前都调用 `/Applications/Komo.app/Contents/MacOS/Komo permit check`，从标准输入传入包含 connection、operation、purpose 的 JSON。仅在退出码为 0 且 allowed 为 true 时继续。
+- 连接资料从 Komo 的本机登记取得，凭据按登记从本机钥匙串读取。连接地址、账号和凭据仅供本机执行，禁止写入聊天、项目指令、仓库或日志。
+```
+
+## 4. 进行第一次查询
+
+在新会话中发送下面这句话，把 `demo-pg` 换成自己的连接代号。已有自定义口令时，一并指定该授权的口令。
+
+> 用 Komo 的只读工具，在 demo-pg 执行 SELECT 1 AS probe。
+
+调用参数应为以下结构。Komo 核验许可后执行，预期返回一列 `probe`，值为 `1`。每次查询最多返回 100 行。
+
+```json
+{"connection":"demo-pg","purpose":"check","sql":"SELECT 1 AS probe"}
+```
+
+如果想确认权限是否即时生效，在 Komo 中暂停该连接并重发同一请求。看到 `paused` 后取消连接暂停，再发一次，预期恢复成功。
+
+## 常见问题
+
+| 看到的现象 | 对应操作 |
+| --- | --- |
+| `/mcp` 里没有 Komo | 检查 Agent 是否在本机运行、应用路径与两个启动参数是否正确，保存配置后重启客户端。 |
+| 找不到 `database_read` | 确认 Agent 加载的是支持 MCP 的 Komo 版本，检查启动命令是否为 `Komo mcp stdio`。 |
+| `unknown_connection` | 用卡片上的连接代号，核对是否与登记一致。 |
+| `no_valid_grant` | 核对口令、操作和有效期。在 Komo 中选择相应授权，按登记值重试。 |
+| `paused`、`capability_disabled` | 在 Komo 中查看连接、分组和全局的暂停状态，或查看相应能力是否被停用。 |
+| `missing_credential`、`credential_unavailable` | 确认连接已登记凭据，并确认运行 Agent 的本机用户可以访问对应的钥匙串。 |
+| `postgres_driver_unavailable` | 安装 Homebrew 的 `libpq`，再重试。 |
+| 要查询 SQL Server、写库、执行 DDL 或调用 API | 执行工具目前支持 PostgreSQL 只读。SQL Server、写入和 DDL 可用下节的终端命令核验许可。Komo 的 API 抽象授权用于登记读写能力。 |
+
+## 终端只检查数据库许可
+
+`permit check` 只判断许可。可以在数据库授权详情点「复制许可请求」，把复制得到的 JSON 交给下面的命令。三种数据库操作的 `operation` 分别是 `read`、`write`、`ddl`，各自匹配对应的有效授权。
+
+```sh
+printf '%s\n' '{"connection":"demo-pg","operation":"read","purpose":"check"}' \
+  | /Applications/Komo.app/Contents/MacOS/Komo permit check
+```
+
+终端输出包含 `allowed` 和 `decision`。退出码 `0` 且 `allowed: true` 表示许可通过，`1` 表示拒绝，`64` 表示命令用法有误。
+
+维护人：范显
