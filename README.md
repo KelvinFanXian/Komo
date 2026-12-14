@@ -31,7 +31,7 @@ flowchart LR
     H -- "已变化" --> J["取消停止并提示"]
 ```
 
-完整边界与验收场景见 [首版规划](docs/PLAN.md)。
+完整边界与验收场景见 [规划与边界](docs/PLAN.md)。
 
 ### 连接许可
 
@@ -54,7 +54,7 @@ printf '%s' '{"connection":"example","operation":"read","purpose":"fixture"}' \
 
 安装 Komo 后，使用 `codex mcp add komo -- /Applications/Komo.app/Contents/MacOS/Komo mcp stdio` 注册，或在 Codex 的 MCP 设置中以 STDIO 类型添加同一命令。PostgreSQL 查询需要本机安装 Homebrew 的 `libpq`，可运行 `brew install libpq`。
 
-`database_read` 传入连接代号、Komo 已登记的用途代码及一条 PostgreSQL 查询。Komo 在本机核验当次许可，从本机登记和钥匙串取得连接资料，确认数据库、会话账号和事务只读状态后执行查询。结果最多返回 100 行。每次调用重新读取许可，暂停和撤销会作用于后续调用。
+`database_read` 传入连接代号、Komo 已登记的用途代码及一条 PostgreSQL 查询。Komo 在本机核验当次许可，从本机登记和钥匙串取得连接资料，确认数据库、会话账号和事务只读状态后执行查询。结果最多返回 100 行。每次调用重新读取许可，暂停和撤销会作用于后续调用。目前只有 PostgreSQL 只读查询接入 MCP；SQL Server 查询、数据库写入和具体 API 调用尚未接入执行工具。
 
 示例参数使用下列虚构代号和用途。
 
@@ -94,7 +94,8 @@ open /Applications/Komo.app
 
 ## 文档
 
-- [首版规划](docs/PLAN.md)
+- [更新记录](docs/CHANGELOG.md)
+- [规划与边界](docs/PLAN.md)
 - [开发状态](docs/STATUS.md)
 - [验证记录](docs/TEST_REPORT.md)
 
