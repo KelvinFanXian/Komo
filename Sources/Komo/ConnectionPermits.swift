@@ -69,10 +69,6 @@ enum PermitOperation: String, CaseIterable, Codable, Identifiable {
         default: false
         }
     }
-
-    var requiresBatch: Bool { self == .write || self == .ddl }
-
-    var supportsBatch: Bool { usesHTTPRoute || requiresBatch }
 }
 
 struct PermitCapability: Codable, Hashable, Identifiable {
@@ -177,7 +173,7 @@ struct PermitGrant: Codable, Identifiable {
 
     func request(for alias: String) -> PermitRequest {
         PermitRequest(connection: alias, operation: operation, route: route.isEmpty ? nil : route,
-                      purpose: purpose, batch: batch.isEmpty ? nil : batch)
+                      purpose: purpose, batch: operation.usesHTTPRoute && !batch.isEmpty ? batch : nil)
     }
 
     var isValid: Bool {
@@ -196,6 +192,8 @@ struct PermitRequest: Codable {
     var hasValidScope: Bool {
         guard !purpose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         let route = route ?? ""
+        // Older database requests can still carry a batch. Only legacy HTTP permits use it.
+        if !operation.isAPI { return route.isEmpty }
         if operation.usesHTTPRoute {
             guard route.hasPrefix("/"), !route.hasPrefix("//"),
                   !route.contains(where: { $0.isWhitespace || $0 == "?" || $0 == "#" }) else { return false }
@@ -203,8 +201,8 @@ struct PermitRequest: Codable {
             return false
         }
         let batch = batch ?? ""
-        if batch.isEmpty { return !operation.requiresBatch }
-        return operation.supportsBatch && !batch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return batch.isEmpty || (operation.usesHTTPRoute &&
+            !batch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 }
 
@@ -323,7 +321,7 @@ struct PermitRegistry: Codable {
         let capability = PermitCapability(operation: request.operation, route: request.route ?? "")
         guard grants.contains(where: {
             $0.isCurrent(for: connection, at: now) && $0.capability == capability &&
-            $0.purpose == request.purpose && $0.batch == (request.batch ?? "")
+            $0.purpose == request.purpose && (!request.operation.isAPI || $0.batch == (request.batch ?? ""))
         }) else { return .noGrant }
         guard connection.isEnabled(capability) else { return .disabledCapability }
         if request.operation.isAbstractAPI { return .apiScopeRequired }

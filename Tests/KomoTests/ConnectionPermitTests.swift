@@ -5,24 +5,37 @@ import XCTest
 final class ConnectionPermitTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 2_000_000_000)
 
-    func testChecksBatchScopeAndCredentialBeforeAllowingWrite() {
-        let (registry, connection) = fixture(operation: .write, batch: "sample-01")
-        let request = registry.grants[0].request(for: connection.alias)
-        XCTAssertEqual(request.batch, "sample-01")
-        XCTAssertEqual(registry.decision(for: request, at: now) { $0 == connection.credentialID }, .allowed)
-        XCTAssertEqual(registry.decision(for: request, at: now) { _ in false }, .missingCredential)
+    func testDatabaseOperationsMatchPurposeWithoutBatchAndPreserveLegacyGrants() throws {
+        for operation in [PermitOperation.read, .write, .ddl] {
+            let (fixtureRegistry, connection) = fixture(operation: operation,
+                                                        batch: operation == .read ? "" : "legacy-batch")
+            let encoded = try JSONEncoder().encode(fixtureRegistry)
+            var registry = try JSONDecoder().decode(PermitRegistry.self, from: encoded)
+            XCTAssertTrue(registry.isValid)
+            var request = registry.grants[0].request(for: connection.alias)
+            XCTAssertNil(request.batch)
+            XCTAssertEqual(registry.decision(for: request, at: now) { $0 == connection.credentialID }, .allowed)
+            XCTAssertEqual(registry.decision(for: request, at: now) { _ in false }, .missingCredential)
+            XCTAssertEqual(registry.decision(for: request, at: registry.grants[0].expiresAt) { _ in true }, .noGrant)
 
-        var wrongBatch = request
-        wrongBatch.batch = "sample-02"
-        XCTAssertEqual(registry.decision(for: wrongBatch, at: now) { _ in true }, .noGrant)
-        wrongBatch.batch = nil
-        XCTAssertEqual(registry.decision(for: wrongBatch, at: now) { _ in true }, .invalidRequest)
-        let otherPurpose = PermitRequest(connection: connection.alias, operation: .write,
-                                         purpose: "other", batch: "sample-01")
-        XCTAssertEqual(registry.decision(for: otherPurpose, at: now) { _ in true }, .noGrant)
-        let ddl = PermitRequest(connection: connection.alias, operation: .ddl,
-                                purpose: "fixture", batch: "sample-01")
-        XCTAssertEqual(registry.decision(for: ddl, at: now) { _ in true }, .noGrant)
+            if operation != .read {
+                request.batch = "legacy-batch"
+                XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .allowed)
+                request.batch = nil
+            }
+            let wrongPurpose = PermitRequest(connection: connection.alias, operation: operation, purpose: "Fixture")
+            XCTAssertEqual(registry.decision(for: wrongPurpose, at: now) { _ in true }, .noGrant)
+            let wrongOperation: PermitOperation = operation == .read ? .write : .read
+            let wrongCapability = PermitRequest(connection: connection.alias, operation: wrongOperation, purpose: "fixture")
+            XCTAssertEqual(registry.decision(for: wrongCapability, at: now) { _ in true }, .noGrant)
+
+            registry.connections[0].paused = true
+            XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .paused)
+            registry.connections[0].paused = false
+            XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .allowed)
+            XCTAssertTrue(registry.revoke([registry.grants[0].id], for: connection, at: now))
+            XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .noGrant)
+        }
     }
 
     func testDeniesExpiredRevokedPausedAndChangedTargets() {
@@ -46,10 +59,13 @@ final class ConnectionPermitTests: XCTestCase {
     }
 
     func testAPIMatchesMethodAndPathExactly() {
-        let (registry, connection) = fixture(operation: .get, route: "/sample")
+        let (registry, connection) = fixture(operation: .get, route: "/sample", batch: "api-fixture")
         var request = PermitRequest(connection: connection.alias, operation: .get, route: "/sample",
-                                    purpose: "fixture")
+                                    purpose: "fixture", batch: "api-fixture")
         XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .allowed)
+        request.batch = nil
+        XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .noGrant)
+        request.batch = "api-fixture"
         request.route = "/sample/other"
         XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .noGrant)
         request.route = "/sample?other=1"
@@ -230,17 +246,16 @@ final class ConnectionPermitTests: XCTestCase {
         var registry = fixtureRegistry
         let original = try XCTUnwrap(registry.grants.first)
         let read = PermitRequest(connection: connection.alias, operation: .read, purpose: original.purpose)
-        let write = PermitRequest(connection: connection.alias, operation: .write, purpose: "corrected",
-                                  batch: "sample-batch")
+        let write = PermitRequest(connection: connection.alias, operation: .write, purpose: "corrected")
         var replacement = PermitGrant(connectionID: connection.id, targetRevision: connection.targetRevision,
-                                      operation: .write, purpose: write.purpose, source: "test",
+                                      operation: .write, purpose: "", source: "test",
                                       expiresAt: now.addingTimeInterval(300), grantedAt: now)
 
         XCTAssertFalse(registry.applyGrant(replacement, replacing: original.id, at: now))
         XCTAssertNil(registry.grants.first?.revokedAt)
         XCTAssertEqual(registry.decision(for: read, at: now) { _ in true }, .allowed)
 
-        replacement.batch = try XCTUnwrap(write.batch)
+        replacement.purpose = write.purpose
         XCTAssertTrue(registry.applyGrant(replacement, replacing: original.id, at: now))
         XCTAssertEqual(registry.grants.first?.revokedAt, now)
         XCTAssertEqual(registry.decision(for: read, at: now) { _ in true }, .noGrant)
@@ -258,11 +273,11 @@ final class ConnectionPermitTests: XCTestCase {
         let (fixtureRegistry, connection) = fixture(operation: .read)
         var registry = fixtureRegistry
         let write = PermitGrant(connectionID: connection.id, targetRevision: connection.targetRevision,
-                                operation: .write, purpose: "write", batch: "fixture-01", source: "test",
+                                operation: .write, purpose: "write", source: "test",
                                 expiresAt: now.addingTimeInterval(300), grantedAt: now)
         let readRequest = PermitRequest(connection: connection.alias, operation: .read, purpose: "fixture")
         let writeRequest = PermitRequest(connection: connection.alias, operation: .write,
-                                         purpose: write.purpose, batch: write.batch)
+                                         purpose: write.purpose)
 
         XCTAssertTrue(registry.applyGrant(write, replacing: nil, at: now))
         registry.connections[0].setEnabled(false, for: write.capability)

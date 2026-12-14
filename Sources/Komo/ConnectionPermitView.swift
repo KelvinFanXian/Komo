@@ -660,7 +660,7 @@ struct ConnectionPermitView: View {
                     Text(grantSummary(grant)).foregroundStyle(.secondary)
                         .lineLimit(1)
                     Spacer(minLength: 4)
-                    if !grant.batch.isEmpty {
+                    if connection.group == .database || !grant.batch.isEmpty {
                         ActionIconButton(title: "复制许可请求", symbol: "doc.on.doc") {
                             copyRequest(grant, for: connection)
                         }
@@ -956,7 +956,7 @@ private struct ConnectionGrantEditor: View {
     @State private var operation: PermitOperation
     private let legacyRoute: String
     @State private var purpose: String
-    private let originalBatch: String?
+    private let legacyBatch: String
     @State private var draftID = UUID()
     @State private var expiresAt: Date
 
@@ -970,15 +970,15 @@ private struct ConnectionGrantEditor: View {
         _operation = State(initialValue: original?.operation ?? (connection.group == .database ? .read : .apiRead))
         legacyRoute = original?.route ?? ""
         _purpose = State(initialValue: original?.purpose ?? "")
-        originalBatch = original?.batch
+        legacyBatch = original?.batch ?? ""
         _expiresAt = State(initialValue: original?.expiresAt ?? Date.now.addingTimeInterval(3600))
     }
 
     private var grant: PermitGrant {
-        let batch = originalBatch ?? (operation.requiresBatch ? draftID.uuidString : "")
-        return PermitGrant(id: draftID, connectionID: connection.id, targetRevision: connection.targetRevision,
-                           operation: operation, route: operation.usesHTTPRoute ? legacyRoute : "", purpose: purpose, batch: batch,
-                           source: "本机手动授权", expiresAt: expiresAt, grantedAt: .now)
+        PermitGrant(id: draftID, connectionID: connection.id, targetRevision: connection.targetRevision,
+                    operation: operation, route: operation.usesHTTPRoute ? legacyRoute : "", purpose: purpose,
+                    batch: operation.usesHTTPRoute ? legacyBatch : "",
+                    source: "本机手动授权", expiresAt: expiresAt, grantedAt: .now)
     }
 
     var body: some View {
@@ -994,7 +994,7 @@ private struct ConnectionGrantEditor: View {
                     }
                     if connection.group == .api { picker.pickerStyle(.segmented) } else { picker }
                 }
-                TextField("用途", text: $purpose)
+                TextField(connection.group == .database ? "口令" : "用途", text: $purpose)
                 DatePicker("有效至", selection: $expiresAt)
                 if !isEditing && !connection.isEnabled(grant.capability) {
                     Text("这项能力此前已停用，保存后只启用本次填写的范围。")
