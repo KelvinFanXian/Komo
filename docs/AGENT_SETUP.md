@@ -2,6 +2,14 @@
 
 这份指南以 Codex 为例。完成后，可以让 Agent 通过 Komo 查询已授权的 PostgreSQL。Komo 在本机核验许可、从钥匙串取凭据并执行只读查询。支持本机 STDIO MCP 的其他客户端可以使用同一启动命令。
 
+## 让 Agent 帮你接入
+
+Komo 安装到「应用程序」后，可以把这句话交给要接入的本机 Agent。
+
+> 我本机装了 Komo。请读取 `/Applications/Komo.app/Contents/Resources/AGENT_SETUP.md`，按这份指南检查并配置本机 MCP 和项目的 Agent 规则。已有配置就验证。如果需要我在 Komo 登记连接或授权，请告诉我在哪操作。
+
+Agent 可以先检查是否已注册 `komo`，接着按客户端的配置方式完成注册并合并项目规则。数据库资料和凭据由用户在 Komo 窗口登记。MCP 加载后，Komo 会在握手时向客户端提供许可和口令规则。注册是让客户端收到这些规则的入口。
+
 ## 1. 在 Komo 登记连接和授权
 
 1. 将 Komo 安装到「应用程序」目录并打开。选择「连接许可 → 新增连接 → PostgreSQL」。已有连接可以直接打开相应卡片。

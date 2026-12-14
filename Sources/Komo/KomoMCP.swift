@@ -7,12 +7,12 @@ enum KomoMCP {
     private static var schema: [String: Any] {
         [
             "name": tool,
-            "description": "在本机 Komo 检查许可后执行一条 PostgreSQL 只读 SELECT。purpose 使用覆盖本次任务的 Komo 登记用途代码原值。最多返回 100 行。工具在本机获取连接资料和凭据。",
+            "description": "在本机 Komo 核验许可后执行一条 PostgreSQL 只读 SELECT。purpose 填授权口令。用户未提供口令时用 check 核验一次。结果最多 100 行。",
             "inputSchema": [
                 "type": "object",
                 "properties": [
                     "connection": ["type": "string", "description": "Komo 登记的数据库连接代号"],
-                    "purpose": ["type": "string", "description": "Komo 已登记且覆盖本次任务的用途代码"],
+                    "purpose": ["type": "string", "description": "Komo 授权口令。原样传入用户提供的口令，未提供时传 check。"],
                     "sql": ["type": "string", "description": "一条只读 SELECT，可包含 WITH"]
                 ],
                 "required": ["connection", "purpose", "sql"],
@@ -63,7 +63,12 @@ enum KomoMCP {
             result = [
                 "protocolVersion": version, "capabilities": ["tools": [:]],
                 "serverInfo": ["name": "Komo", "version": "1.0.0"],
-                "instructions": "数据库只读操作使用 database_read。先确认 Komo 授权覆盖本次任务并传入其已登记的用途代码。请将 SQL 限于任务所需业务字段，禁止查询或披露连接资料、密码与其他凭据。"
+                "instructions": """
+                    数据库访问先由本机 Komo 核验许可。PostgreSQL 只读使用 database_read。
+                    用户提供的口令原样传入 purpose，未提供时用 check 核验一次。许可被拒绝或工具不可用时停止并说明原因。
+                    其他数据库操作每次执行前调用 Komo permit check，按连接代号、操作和口令检查有效授权。
+                    数据库连接资料和凭据在本机使用，禁止在对话、项目文件或日志中披露。SQL 限于任务所需的业务字段。
+                    """
             ]
         case "ping":
             result = [:]

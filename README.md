@@ -7,7 +7,7 @@ Komo 是 macOS 原生的 Agent 开发监控台。主窗口提供「开发服务�
 ## 快速开始
 
 - [安装到当前 Mac](#安装到当前-mac)
-- [配置本机 Agent](docs/AGENT_SETUP.md)，从登记授权到执行第一条只读查询。
+- [配置本机 Agent](docs/AGENT_SETUP.md)。也可以把指南里的接入指令交给 Agent，让它完成本机配置。
 
 ## 监控模块
 
