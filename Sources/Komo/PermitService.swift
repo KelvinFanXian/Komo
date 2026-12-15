@@ -4,6 +4,7 @@ import Foundation
 // Only the desktop app owns a listener. Each request uses a new local connection.
 private enum ServiceRequest: Codable {
     case check(Data)
+    case probe(connection: String, purpose: String)
     case databaseRead(connection: String, purpose: String, sql: String)
 }
 
@@ -20,6 +21,13 @@ struct PermitServiceClient {
         let reply = try send(.databaseRead(connection: connection, purpose: purpose, sql: sql))
         guard let code = reply["decision"] as? String else { throw IPC.unavailable }
         guard code == PermitDecision.allowed.rawValue else { throw DatabaseReadError(code) }
+        return reply
+    }
+
+    func probe(connection: String, purpose: String) throws -> [String: Any] {
+        let reply = try send(.probe(connection: connection, purpose: purpose))
+        guard let code = reply["decision"] as? String else { throw IPC.unavailable }
+        guard code == "allowed" && reply["connected"] as? Bool == true else { throw DatabaseReadError(code) }
         return reply
     }
 
@@ -57,6 +65,9 @@ final class PermitService {
 
     init(directory: String = PermitService.directory,
          check: @escaping @Sendable (Data) -> PermitDecision = { PermitService.evaluate($0) },
+         probe: @escaping @Sendable (String, String) throws -> [String: Any] = {
+             try DatabaseRead().probe(connection: $0, purpose: $1)
+         },
          read: @escaping @Sendable (String, String, String) throws -> [String: Any] = {
              try DatabaseRead().run(connection: $0, purpose: $1, sql: $2)
          }) throws {
@@ -96,17 +107,19 @@ final class PermitService {
                     try IPC.verifyPeer(peer)
                     let request = try JSONDecoder().decode(ServiceRequest.self, from: IPC.read(peer, limit: IPC.requestLimit))
                     let reply: [String: Any]
-                    switch request {
-                    case .check(let input):
-                        reply = ["decision": check(input).rawValue]
-                    case .databaseRead(let alias, let purpose, let sql):
-                        do {
+                    do {
+                        switch request {
+                        case .check(let input):
+                            reply = ["decision": check(input).rawValue]
+                        case .probe(let alias, let purpose):
+                            reply = try probe(alias, purpose)
+                        case .databaseRead(let alias, let purpose, let sql):
                             reply = try read(alias, purpose, sql)
-                        } catch let error as DatabaseReadError {
-                            reply = ["decision": error.code]
-                        } catch {
-                            reply = ["decision": "query_failed"]
                         }
+                    } catch let error as DatabaseReadError {
+                        reply = ["decision": error.code]
+                    } catch {
+                        reply = ["decision": "query_failed"]
                     }
                     try IPC.write(JSONSerialization.data(withJSONObject: reply), to: peer, limit: IPC.replyLimit)
                 } catch {

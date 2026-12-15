@@ -36,8 +36,8 @@ enum KomoEntry {
         if arguments.first == "mcp" {
             exit(KomoMCP.run(arguments: arguments.dropFirst()))
         }
-        // Only the desktop service loads libpq. Ignore inherited connection overrides.
-        for name in ProcessInfo.processInfo.environment.keys where name.hasPrefix("PG") {
+        // Only the desktop service loads database drivers. Ignore inherited connection overrides.
+        for name in ProcessInfo.processInfo.environment.keys where name.hasPrefix("PG") || name.hasPrefix("MYSQL_") {
             unsetenv(name)
         }
         KomoApp.main()

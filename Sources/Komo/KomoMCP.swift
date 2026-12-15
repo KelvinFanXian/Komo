@@ -3,6 +3,22 @@ import Foundation
 
 enum KomoMCP {
     private static let tool = "database_read"
+    private static let probeTool = "database_probe"
+    private static var probeSchema: [String: Any] {
+        [
+            "name": probeTool,
+            "description": "使用读许可测试 MySQL 或 Redis 连接，仅返回是否连通，不查询业务数据。",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "connection": ["type": "string", "description": "数据库连接代号"],
+                    "purpose": ["type": "string", "description": "授权口令，用户未提供时填 check"]
+                ],
+                "required": ["connection", "purpose"], "additionalProperties": false
+            ],
+            "annotations": ["readOnlyHint": true, "openWorldHint": true]
+        ]
+    }
     private static let protocols = ["2025-11-25", "2025-06-18", "2025-03-26"]
     private static var schema: [String: Any] {
         [
@@ -29,7 +45,7 @@ enum KomoMCP {
         }
         let client = PermitServiceClient()
         while let line = readLine() {
-            if let response = respond(Data(line.utf8), runQuery: client.databaseRead),
+            if let response = respond(Data(line.utf8), runQuery: client.databaseRead, probe: client.probe),
                var json = try? JSONSerialization.data(withJSONObject: response) {
                 json.append(10)
                 FileHandle.standardOutput.write(json)
@@ -38,7 +54,8 @@ enum KomoMCP {
         return 0
     }
 
-    static func respond(_ data: Data, runQuery: (String, String, String) throws -> [String: Any]) -> [String: Any]? {
+    static func respond(_ data: Data, runQuery: (String, String, String) throws -> [String: Any],
+                        probe: (String, String) throws -> [String: Any] = PermitServiceClient().probe) -> [String: Any]? {
         guard data.count <= 131_072, let decoded = try? JSONSerialization.jsonObject(with: data) else {
             return failure(id: NSNull(), code: -32700, message: "Parse error")
         }
@@ -60,6 +77,8 @@ enum KomoMCP {
                 "protocolVersion": version, "capabilities": ["tools": [:]],
                 "serverInfo": ["name": "Komo", "version": "1.0.0"],
                 "instructions": """
+                    Komo 只管理数据库。Git、GitHub 和普通 API 调用不查 Komo，不索要许可或口令。
+                    MySQL 和 Redis 仅在用户要求试连时用 database_probe，需要读许可。禁止用它执行查询。
                     数据库访问先由运行中的本机 Komo 核验许可。PostgreSQL 只读使用 database_read。
                     用户提供的口令原样传入 purpose，未提供时用 check 核验一次。许可被拒绝或工具不可用时停止并说明原因。
                     收到 service_unavailable 时停止并请用户打开 Komo。禁止直接读取登记文件、钥匙串或自行连接数据库。
@@ -70,16 +89,21 @@ enum KomoMCP {
         case "ping":
             result = [:]
         case "tools/list":
-            result = ["tools": [schema]]
+            result = ["tools": [schema, probeSchema]]
         case "tools/call":
-            guard parameters?["name"] as? String == tool,
+            guard let name = parameters?["name"] as? String,
                   let arguments = parameters?["arguments"] as? [String: String],
-                  Set(arguments.keys) == ["connection", "purpose", "sql"],
-                  let alias = arguments["connection"], let purpose = arguments["purpose"], let sql = arguments["sql"] else {
+                  let alias = arguments["connection"], let purpose = arguments["purpose"] else {
                 return failure(id: id, code: -32602, message: "Invalid tool or arguments")
             }
             do {
-                result = toolResult(try runQuery(alias, purpose, sql), isError: false)
+                if name == probeTool && arguments.count == 2 {
+                    result = toolResult(try probe(alias, purpose), isError: false)
+                } else if name == tool && arguments.count == 3, let sql = arguments["sql"] {
+                    result = toolResult(try runQuery(alias, purpose, sql), isError: false)
+                } else {
+                    return failure(id: id, code: -32602, message: "Invalid tool or arguments")
+                }
             } catch let error as DatabaseReadError {
                 result = toolResult(["decision": error.code], isError: true)
             } catch {

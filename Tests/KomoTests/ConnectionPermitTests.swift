@@ -58,20 +58,13 @@ final class ConnectionPermitTests: XCTestCase {
         XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .noGrant)
     }
 
-    func testAPIMatchesMethodAndPathExactly() {
-        let (registry, connection) = fixture(operation: .get, route: "/sample", batch: "api-fixture")
-        var request = PermitRequest(connection: connection.alias, operation: .get, route: "/sample",
-                                    purpose: "fixture", batch: "api-fixture")
-        XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .allowed)
-        request.batch = nil
-        XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .noGrant)
-        request.batch = "api-fixture"
-        request.route = "/sample/other"
-        XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .noGrant)
-        request.route = "/sample?other=1"
-        XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .invalidRequest)
-        let database = PermitRequest(connection: connection.alias, operation: .read, purpose: "fixture")
-        XCTAssertEqual(registry.decision(for: database, at: now) { _ in true }, .wrongOperation)
+    func testRejectsFormerAPIOperations() throws {
+        for operation in ["api_read", "api_write", "GET", "POST", "HEAD", "PATCH", "PUT", "DELETE"] {
+            let input = try JSONSerialization.data(withJSONObject: [
+                "connection": "sample", "operation": operation, "purpose": "check"
+            ])
+            XCTAssertThrowsError(try JSONDecoder().decode(PermitRequest.self, from: input))
+        }
     }
 
     func testServiceReloadsPrivateStateAndFailsClosed() throws {
@@ -114,14 +107,7 @@ final class ConnectionPermitTests: XCTestCase {
     }
 
     func testConnectionRejectsEmbeddedCredentials() {
-        var target = ConnectionTarget(kind: .api, address: "https://example.invalid",
-                                      resource: "sample", account: "example")
-        XCTAssertTrue(target.isComplete)
-        target.address = "https://example:fixture@example.invalid"
-        XCTAssertFalse(target.isComplete)
-        target.address = "https://example.invalid?token=fixture"
-        XCTAssertFalse(target.isComplete)
-        target.kind = .postgresql
+        var target = ConnectionTarget(kind: .postgresql, resource: "sample", account: "example")
         target.address = "example.invalid:5432"
         XCTAssertTrue(target.isComplete)
         target.address = "postgresql://example:fixture@example.invalid/sample"
@@ -132,9 +118,9 @@ final class ConnectionPermitTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let file = PermitFile(directory: directory)
-        var connection = PermitConnection(alias: "example", target: ConnectionTarget(kind: .api, environment: "sample"))
+        var connection = PermitConnection(alias: "example", target: ConnectionTarget(kind: .postgresql, environment: "sample"))
         let history = ImportedAuthorization(title: "Example", fields: [.init(label: "授权期限", value: "原批次")])
-        XCTAssertTrue(connection.isValid)
+        XCTAssertFalse(connection.isValid)
         connection.importedAuthorization = history
         XCTAssertTrue(connection.isValid)
         connection.credentialID = UUID()
@@ -147,10 +133,10 @@ final class ConnectionPermitTests: XCTestCase {
         registry = try file.load()
         XCTAssertEqual(registry.connections.first?.importedAuthorization, history)
 
-        let request = PermitRequest(connection: "example", operation: .get, route: "/sample", purpose: "fixture")
+        let request = PermitRequest(connection: "example", operation: .read, purpose: "fixture")
         XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .incompleteTarget)
 
-        registry.connections[0].target.address = "https://example.invalid"
+        registry.connections[0].target.address = "example.invalid"
         registry.connections[0].target.resource = "sample"
         registry.connections[0].target.account = "example"
         registry.connections[0].credentialID = UUID()
@@ -162,18 +148,20 @@ final class ConnectionPermitTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let file = PermitFile(directory: directory)
         let (dbRegistry, database) = fixture(operation: .read)
-        let (apiRegistry, apiFixture) = fixture(operation: .get, route: "/sample")
-        var api = apiFixture
-        api.alias = "sample-api"
+        let (redisRegistry, redisFixture) = fixture(operation: .read)
+        var redis = redisFixture
+        redis.alias = "sample-redis"
+        redis.target = ConnectionKind.redis.newTarget
+        redis.target.address = "localhost"
         var registry = dbRegistry
-        registry.connections.append(api)
-        registry.grants.append(contentsOf: apiRegistry.grants)
+        registry.connections.append(redis)
+        registry.grants.append(contentsOf: redisRegistry.grants)
         let read = PermitRequest(connection: database.alias, operation: .read, purpose: "fixture")
-        let get = PermitRequest(connection: api.alias, operation: .get, route: "/sample", purpose: "fixture")
+        let redisRead = PermitRequest(connection: redis.alias, operation: .read, purpose: "fixture")
 
-        func verify(_ databaseDecision: PermitDecision, _ apiDecision: PermitDecision) {
+        func verify(_ databaseDecision: PermitDecision, _ redisDecision: PermitDecision) {
             XCTAssertEqual(registry.decision(for: read, at: now) { _ in true }, databaseDecision)
-            XCTAssertEqual(registry.decision(for: get, at: now) { _ in true }, apiDecision)
+            XCTAssertEqual(registry.decision(for: redisRead, at: now) { _ in true }, redisDecision)
         }
         verify(.allowed, .allowed)
 
@@ -237,7 +225,7 @@ final class ConnectionPermitTests: XCTestCase {
         registry.setAllPaused(true)
         _ = try file.save(registry)
         registry = try file.load()
-        XCTAssertEqual(registry.version, 3)
+        XCTAssertEqual(registry.version, 4)
         XCTAssertEqual(registry.pauseScope(for: connection), .all)
         XCTAssertEqual(registry.grants.map(\.id), fixtureRegistry.grants.map(\.id))
     }
@@ -293,27 +281,6 @@ final class ConnectionPermitTests: XCTestCase {
         XCTAssertEqual(registry.grants.first(where: { $0.id == write.id })?.expiresAt, write.expiresAt)
     }
 
-    func testAPICapabilityCheckboxScopesToMethodAndPath() {
-        let (fixtureRegistry, connection) = fixture(operation: .get, route: "/one")
-        var registry = fixtureRegistry
-        let second = PermitGrant(connectionID: connection.id, targetRevision: connection.targetRevision,
-                                 operation: .get, route: "/two", purpose: "fixture", source: "test",
-                                 expiresAt: now.addingTimeInterval(300), grantedAt: now)
-        let firstRequest = PermitRequest(connection: connection.alias, operation: .get, route: "/one", purpose: "fixture")
-        let secondRequest = PermitRequest(connection: connection.alias, operation: .get, route: "/two", purpose: "fixture")
-        XCTAssertTrue(registry.applyGrant(second, replacing: nil, at: now))
-        registry.connections[0].setEnabled(false, for: PermitCapability(operation: .get, route: "/one"))
-        XCTAssertEqual(registry.decision(for: firstRequest, at: now) { _ in true }, .disabledCapability)
-        XCTAssertEqual(registry.decision(for: secondRequest, at: now) { _ in true }, .allowed)
-
-        let revised = PermitGrant(connectionID: connection.id, targetRevision: connection.targetRevision,
-                                  operation: .get, route: "/one", purpose: "corrected", source: "test",
-                                  expiresAt: now.addingTimeInterval(300), grantedAt: now)
-        XCTAssertTrue(registry.applyGrant(revised, replacing: registry.grants[0].id, at: now))
-        let revisedRequest = PermitRequest(connection: connection.alias, operation: .get, route: "/one", purpose: "corrected")
-        XCTAssertEqual(registry.decision(for: revisedRequest, at: now) { _ in true }, .disabledCapability)
-    }
-
     func testAuthorizingDisabledCapabilityDoesNotRestoreOlderScope() throws {
         let (fixtureRegistry, connection) = fixture(operation: .read)
         var registry = fixtureRegistry
@@ -358,74 +325,139 @@ final class ConnectionPermitTests: XCTestCase {
         let (fixtureRegistry, existing) = fixture(operation: .read)
         let databaseA = PermitConnection(alias: "db-a", target: existing.target)
         let databaseB = PermitConnection(alias: "db-b", target: existing.target)
-        let apiA = PermitConnection(alias: "api-a", target: ConnectionTarget(
-            kind: .api, address: "https://example.invalid", resource: "sample", account: "example"))
-        let apiB = PermitConnection(alias: "api-b", target: apiA.target)
+        let redisA = PermitConnection(alias: "redis-a", target: ConnectionTarget(
+            kind: .redis, address: "example.invalid", resource: "0", account: "example"))
+        let redisB = PermitConnection(alias: "redis-b", target: redisA.target)
         var registry = fixtureRegistry
-        registry.connections = [apiB, existing, databaseB, apiA, databaseA]
+        registry.connections = [redisB, existing, databaseB, redisA, databaseA]
 
         XCTAssertEqual(registry.orderedConnections(in: .database).map(\.id),
                        [databaseA.id, databaseB.id, existing.id])
-        XCTAssertFalse(registry.moveConnection(databaseA.id, to: apiA.id))
+        XCTAssertFalse(registry.moveConnection(databaseA.id, to: redisA.id))
         XCTAssertTrue(registry.moveConnection(databaseA.id, to: existing.id))
         XCTAssertTrue(registry.moveConnection(existing.id, to: databaseB.id))
         let databaseNew = PermitConnection(alias: "db-0", target: existing.target)
-        let apiNew = PermitConnection(alias: "api-0", target: apiA.target)
-        registry.connections += [databaseNew, apiNew]
+        let redisNew = PermitConnection(alias: "redis-0", target: redisA.target)
+        registry.connections += [databaseNew, redisNew]
         _ = try file.save(registry)
 
         let updated = try file.load()
         XCTAssertEqual(updated.orderedConnections(in: .database).map(\.id),
                        [existing.id, databaseB.id, databaseA.id, databaseNew.id])
-        XCTAssertEqual(updated.orderedConnections(in: .api).map(\.id), [apiNew.id, apiA.id, apiB.id])
+        XCTAssertEqual(updated.orderedConnections(in: .redis).map(\.id), [redisNew.id, redisA.id, redisB.id])
         let grant = try XCTUnwrap(updated.grants.first)
         XCTAssertEqual(updated.decision(for: grant.request(for: existing.alias), at: now) { _ in true }, .allowed)
     }
 
-    func testAbstractAPIAuthorizationsStoreReadAndWriteWithoutAllowingConcreteCalls() throws {
+    func testNewDatabaseKindsAndAllowedOperations() throws {
+        XCTAssertEqual(ConnectionKind.allCases, [.postgresql, .sqlServer, .mysql, .redis])
+        for kind in [ConnectionKind.mysql, .redis] {
+            var target = kind.newTarget
+            target.address = "localhost"
+            if kind == .mysql {
+                XCTAssertFalse(target.isComplete)
+                target.account = "demo"
+                target.resource = "sample"
+            } else {
+                XCTAssertEqual(target.account, "default")
+                XCTAssertEqual(target.resource, "0")
+                for bad in ["-1", "a", "", "0.1", "1e3", " 0"] {
+                    var invalid = target
+                    invalid.resource = bad
+                    XCTAssertFalse(invalid.isComplete)
+                }
+            }
+            XCTAssertTrue(target.isComplete)
+            let connection = PermitConnection(alias: "sample", target: target, credentialID: UUID())
+            var registry = PermitRegistry()
+            registry.connections = [connection]
+            for operation in PermitOperation.allCases {
+                let grant = PermitGrant(connectionID: connection.id, targetRevision: connection.targetRevision,
+                                        operation: operation, purpose: "check", source: "fixture",
+                                        expiresAt: now.addingTimeInterval(30), grantedAt: now)
+                let supported = kind != .redis || operation != .ddl
+                XCTAssertEqual(registry.applyGrant(grant, replacing: nil, at: now), supported)
+                if !supported { registry.grants.append(grant) }
+                let request = grant.request(for: connection.alias)
+                XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, supported ? .allowed : .wrongOperation)
+                registry.setPaused(true, for: connection.group)
+                XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .paused)
+                registry.setPaused(false, for: connection.group)
+            }
+        }
+    }
+
+    func testDeleteRemovesHistoryAndNeverRevivesGrantOnAliasReuse() throws {
+        var (registry, connection) = fixture(operation: .read)
+        let credential = try XCTUnwrap(connection.credentialID)
+        var other = connection
+        other.id = UUID()
+        other.alias = "other"
+        registry.connections.append(other)
+        var historic = registry.grants[0]
+        historic.id = UUID()
+        historic.revokedAt = now
+        registry.grants.append(historic)
+        let request = registry.grants[0].request(for: connection.alias)
+        XCTAssertTrue(registry.deleteConnection(connection.id))
+        XCTAssertFalse(registry.deleteConnection(connection.id))
+        XCTAssertTrue(registry.grants.isEmpty)
+        XCTAssertTrue(registry.referencesCredential(credential))
+        XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .unknownConnection)
+        connection.id = UUID()
+        connection.credentialID = UUID()
+        registry.connections.append(connection)
+        XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .noGrant)
+        XCTAssertTrue(registry.deleteConnection(other.id))
+        XCTAssertFalse(registry.referencesCredential(credential))
+    }
+
+    func testUpgradeMixedRegistryPreservesDatabaseOnlyAndIsIdempotent() throws {
+        let (registry, connection) = fixture(operation: .read)
+        typealias Record = [String: Any]
+        let encoded = try JSONEncoder().encode(registry)
+        var root = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? Record)
+        root["version"] = 3
+        var connections = try XCTUnwrap(root["connections"] as? [Record])
+        var grants = try XCTUnwrap(root["grants"] as? [Record])
+        let id = UUID().uuidString
+        connections.append(["id": id, "alias": "former-api", "target": ["kind": "api"]])
+        grants.append(["connectionID": id, "operation": "api_write"])
+        grants.append(["connectionID": UUID().uuidString, "operation": "GET"])
+        root["connections"] = connections
+        root["grants"] = grants
+        root["pauseSettings"] = ["all": false, "groups": ["api", "database"]]
+        root["manuallyOrderedGroups"] = ["api", "database"]
+        let mixed = try JSONSerialization.data(withJSONObject: root)
+        let cleaned = try PermitRegistry.upgradedData(mixed)
+        XCTAssertNil(cleaned.range(of: Data("former-api".utf8)))
+        XCTAssertNil(cleaned.range(of: Data("api_write".utf8)))
+        XCTAssertEqual(try PermitRegistry.upgradedData(cleaned), cleaned)
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
         let file = PermitFile(directory: directory)
-        let connection = PermitConnection(alias: "example-api", displayName: "Example",
-                                          target: ConnectionTarget(kind: .api))
-        var registry = PermitRegistry()
-        registry.connections = [connection]
-        XCTAssertTrue(connection.canAuthorize)
-        XCTAssertFalse(connection.target.isComplete)
-
-        let read = PermitGrant(connectionID: connection.id, targetRevision: connection.targetRevision,
-                               operation: .apiRead, purpose: "fixture", source: "test",
-                               expiresAt: now.addingTimeInterval(300), grantedAt: now)
-        var write = PermitGrant(connectionID: connection.id, targetRevision: connection.targetRevision,
-                                operation: .apiWrite, purpose: "fixture", source: "test",
-                                expiresAt: now.addingTimeInterval(300), grantedAt: now)
-        XCTAssertTrue(registry.applyGrant(read, replacing: nil, at: now))
-        write.route = "/sample"
-        XCTAssertFalse(registry.applyGrant(write, replacing: nil, at: now))
-        write.route = ""
-        XCTAssertTrue(registry.applyGrant(write, replacing: nil, at: now))
-        _ = try file.save(registry)
-        registry = try file.load()
-
-        let request = read.request(for: connection.alias)
-        let writeRequest = write.request(for: connection.alias)
-        let get = PermitRequest(connection: connection.alias, operation: .get, route: "/sample", purpose: "fixture")
-        XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .apiScopeRequired)
-        XCTAssertEqual(registry.decision(for: writeRequest, at: now) { _ in true }, .apiScopeRequired)
-        XCTAssertEqual(registry.decision(for: get, at: now) { _ in true }, .incompleteTarget)
-
-        registry.connections[0].target = ConnectionTarget(kind: .api, address: "https://example.invalid",
-                                                         resource: "sample", account: "example")
-        registry.connections[0].credentialID = UUID()
-        XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .apiScopeRequired)
-        XCTAssertEqual(registry.decision(for: get, at: now) { _ in true }, .noGrant)
+        XCTAssertTrue(FileManager.default.createFile(atPath: directory.appending(path: "registry.json").path,
+                                                     contents: mixed, attributes: [.posixPermissions: 0o600]))
+        try file.prepare()
+        try file.prepare()
+        var result = try file.load()
+        XCTAssertEqual(result.connections.map(\.id), [connection.id])
+        XCTAssertEqual(result.grants.map(\.id), registry.grants.map(\.id))
+        XCTAssertTrue(result.isPaused(.database))
+        XCTAssertFalse(result.isPaused(.redis))
+        result.setPaused(false, for: .database)
+        let request = registry.grants[0].request(for: connection.alias)
+        XCTAssertEqual(result.decision(for: request, at: now) { _ in true }, .allowed)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appending(path: ".upgrade-backup").path))
     }
 
     private func fixture(operation: PermitOperation, route: String = "", batch: String = "")
         -> (PermitRegistry, PermitConnection) {
         let connection = PermitConnection(alias: "example",
-                                          target: ConnectionTarget(kind: operation.isAPI ? .api : .postgresql,
-                                                                   environment: "sample", address: operation.isAPI ? "https://example.invalid" : "example.invalid",
+                                          target: ConnectionTarget(kind: .postgresql,
+                                                                   environment: "sample", address: "example.invalid",
                                                                    resource: "sample", account: "example"),
                                           credentialID: UUID())
         var registry = PermitRegistry()

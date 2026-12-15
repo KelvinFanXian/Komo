@@ -4,7 +4,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 private enum ConnectionVisualStatus {
-    case active, paused(PermitPauseScope), missingCredential, apiScopeRequired, ungranted
+    case active, paused(PermitPauseScope), missingCredential, ungranted
 
     var label: String {
         switch self {
@@ -13,7 +13,6 @@ private enum ConnectionVisualStatus {
         case .paused(.group): "分组已暂停"
         case .paused(.connection): "连接已暂停"
         case .missingCredential: "凭据待登记"
-        case .apiScopeRequired: "待接入具体接口"
         case .ungranted: "未授权"
         }
     }
@@ -23,7 +22,6 @@ private enum ConnectionVisualStatus {
         case .active: "checkmark"
         case .paused: "pause.fill"
         case .missingCredential: "key.fill"
-        case .apiScopeRequired: "lock.fill"
         case .ungranted: "minus"
         }
     }
@@ -33,19 +31,13 @@ private enum ConnectionVisualStatus {
         case .active: Color(red: 0.08, green: 0.48, blue: 0.34)
         case .paused: Color(red: 0.69, green: 0.18, blue: 0.28)
         case .missingCredential: Palette.amber
-        case .apiScopeRequired: Palette.indigo
         case .ungranted: Color(red: 0.46, green: 0.49, blue: 0.55)
         }
     }
 
-    func forCapability(_ capability: PermitCapability) -> Self {
-        if case .paused = self { return self }
-        return capability.operation.isAbstractAPI ? .apiScopeRequired : self
-    }
-
     var needsCapabilityMarker: Bool {
         switch self {
-        case .paused, .missingCredential, .apiScopeRequired: true
+        case .paused, .missingCredential: true
         case .active, .ungranted: false
         }
     }
@@ -59,7 +51,8 @@ private struct ConnectionTypeIcon: View {
         switch kind {
         case .postgresql: Color(red: 0.20, green: 0.40, blue: 0.63)
         case .sqlServer: Color(red: 0.64, green: 0.20, blue: 0.28)
-        case .api: Palette.indigo
+        case .mysql: Color(red: 0.0, green: 0.48, blue: 0.58)
+        case .redis: Color(red: 0.82, green: 0.18, blue: 0.18)
         }
     }
 
@@ -73,8 +66,10 @@ private struct ConnectionTypeIcon: View {
                     .frame(width: 24, height: 24)
             case .sqlServer:
                 Image(systemName: "server.rack").font(.system(size: 19, weight: .semibold))
-            case .api:
-                Image(systemName: "network").font(.system(size: 19, weight: .semibold))
+            case .mysql:
+                Image(systemName: "fish").font(.system(size: 19, weight: .semibold))
+            case .redis:
+                Image(systemName: "square.3.layers.3d").font(.system(size: 20, weight: .bold))
             }
         }
         .foregroundStyle(color)
@@ -155,6 +150,9 @@ struct ConnectionPermitView: View {
     @State private var expandedConnections: Set<UUID> = []
     @State private var selectedCapabilities: [UUID: PermitCapability] = [:]
     @State private var editor: Editor?
+    @State private var testingGrant: UUID?
+    @State private var probeMessage: String?
+    @State private var pendingDelete: PermitConnection?
     @State private var pendingRevoke: RevokeRequest?
     @State private var errorMessage: String?
     @State private var canEdit = false
@@ -204,6 +202,23 @@ struct ConnectionPermitView: View {
                 }
             }
         }
+        .alert("测试连接", isPresented: Binding(
+            get: { probeMessage != nil },
+            set: { if !$0 { probeMessage = nil } }
+        )) {
+            Button("知道了") { probeMessage = nil }
+        } message: {
+            Text(probeMessage ?? "")
+        }
+        .alert("删除数据库连接？", isPresented: Binding(
+            get: { pendingDelete != nil },
+            set: { if !$0 { pendingDelete = nil } }
+        ), presenting: pendingDelete) { connection in
+            Button("取消", role: .cancel) {}
+            Button("删除连接", role: .destructive) { deleteConnection(connection) }
+        } message: { connection in
+            Text("将从本机移除「\(cardHeading(connection))」、全部关联授权和历史，以及该连接独用的钥匙串凭据。此操作无法撤销，不会删除数据库中的数据。")
+        }
         .alert("收回权限？", isPresented: Binding(
             get: { pendingRevoke != nil },
             set: { if !$0 { pendingRevoke = nil } }
@@ -227,7 +242,7 @@ struct ConnectionPermitView: View {
         HStack(spacing: 10) {
             Menu {
                 ForEach(ConnectionKind.allCases) { kind in
-                    Button(kind.label) { editor = .connection(PermitConnection(target: ConnectionTarget(kind: kind))) }
+                    Button(kind.label) { editor = .connection(PermitConnection(target: kind.newTarget)) }
                 }
             } label: {
                 Label("新增连接", systemImage: "plus")
@@ -242,7 +257,7 @@ struct ConnectionPermitView: View {
                 updateRegistry { $0.setAllPaused(!$0.allPaused) }
             }
             .tint(registry.allPaused ? Palette.indigo : .red)
-            .help("应用于全部数据库和 API，保留每项授权及其有效期")
+            .help("应用于全部数据库，保留每项授权及其有效期")
             .disabled(!canEdit)
         }
         .controlSize(.small)
@@ -258,7 +273,7 @@ struct ConnectionPermitView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if registry.connections.isEmpty {
             ContentUnavailableView("尚无连接", systemImage: "lock.shield",
-                                   description: Text("点「新增连接」登记数据库或 API。"))
+                                   description: Text("点「新增连接」登记数据库。"))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -300,7 +315,7 @@ struct ConnectionPermitView: View {
                     HStack(spacing: 10) {
                         Image(systemName: collapsed ? "chevron.right" : "chevron.down")
                             .font(.caption.weight(.bold))
-                        Image(systemName: group == .database ? "cylinder" : "network")
+                        Image(systemName: group == .redis ? "square.3.layers.3d" : "cylinder")
                         Text(group.title)
                             .font(.system(.title3, design: .rounded, weight: .semibold))
                             .foregroundStyle(Palette.ink)
@@ -403,34 +418,25 @@ struct ConnectionPermitView: View {
         let enabled = current.filter { connection.isEnabled($0.capability) }
         let capabilities = Set(enabled.map(\.capability)).sorted(by: capabilityOrder)
         let history = grants.filter { !$0.isCurrent(for: connection, at: now) || !connection.isEnabled($0.capability) }
-        let hasDetails = connection.group == .database || current.count > 1 || !history.isEmpty
         let status = cardStatus(connection, capabilities: capabilities, hasCredential: hasCredential)
 
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 11) {
                 ConnectionTypeIcon(kind: connection.target.kind, status: status)
                 VStack(alignment: .leading, spacing: 5) {
-                    if hasDetails {
-                        Button {
-                            if expanded { expandedConnections.remove(connection.id) }
-                            else { expandedConnections.insert(connection.id) }
-                        } label: {
-                            titleLabel(connection, expanded: expanded)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help(expanded ? "收起连接详情" : "展开连接详情")
-                        .accessibilityLabel(cardHeading(connection))
-                        .accessibilityValue(expanded ? "已展开" : "已收起")
-                    } else {
-                        titleLabel(connection, expanded: nil)
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel(cardHeading(connection))
+                    Button {
+                        if expanded { expandedConnections.remove(connection.id) }
+                        else { expandedConnections.insert(connection.id) }
+                    } label: {
+                        titleLabel(connection, expanded: expanded)
+                            .contentShape(Rectangle())
                     }
-                    if connection.group == .database {
-                        primaryMetadata(connection)
-                            .font(.caption.monospaced())
-                    }
+                    .buttonStyle(.plain)
+                    .help(expanded ? "收起连接详情" : "展开连接详情")
+                    .accessibilityLabel(cardHeading(connection))
+                    .accessibilityValue(expanded ? "已展开" : "已收起")
+                    primaryMetadata(connection)
+                        .font(.caption.monospaced())
                 }
                 Spacer(minLength: 4)
                 cardActions(connection, hasCredential: hasCredential)
@@ -446,7 +452,7 @@ struct ConnectionPermitView: View {
                 }
             }
 
-            if expanded && hasDetails {
+            if expanded {
                 Divider()
                 connectionDetail(connection, current: current, history: history, now: now, hasCredential: hasCredential)
             }
@@ -462,17 +468,11 @@ struct ConnectionPermitView: View {
     private func cardStatus(_ connection: PermitConnection, capabilities: [PermitCapability],
                             hasCredential: Bool) -> ConnectionVisualStatus {
         if let pause = registry.pauseScope(for: connection) { return .paused(pause) }
-        if connection.group == .api {
-            if capabilities.isEmpty { return .ungranted }
-            if capabilities.allSatisfy({ $0.operation.isAbstractAPI }) || !connection.target.isComplete {
-                return .apiScopeRequired
-            }
-        }
         if !hasCredential { return .missingCredential }
         return capabilities.isEmpty ? .ungranted : .active
     }
 
-    private func titleLabel(_ connection: PermitConnection, expanded: Bool?) -> some View {
+    private func titleLabel(_ connection: PermitConnection, expanded: Bool) -> some View {
         HStack(spacing: 6) {
             HStack(spacing: 0) {
                 Text(connection.displayTitle)
@@ -486,11 +486,9 @@ struct ConnectionPermitView: View {
                 }
             }
             .lineLimit(1)
-            if let expanded {
-                Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-            }
+            Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.tertiary)
         }
     }
 
@@ -535,8 +533,8 @@ struct ConnectionPermitView: View {
 
     private func cardActions(_ connection: PermitConnection, hasCredential: Bool) -> some View {
         HStack(spacing: 8) {
-            let needsCredential = connection.group == .database && !hasCredential
-            ActionIconButton(title: connection.group == .api ? "编辑连接" : "编辑连接和凭据",
+            let needsCredential = !hasCredential
+            ActionIconButton(title: "编辑连接和凭据",
                              symbol: needsCredential ? "key" : "pencil",
                              tint: needsCredential ? Palette.amber : Palette.indigo) {
                 editor = .connection(connection)
@@ -560,11 +558,8 @@ struct ConnectionPermitView: View {
 
     private func capabilityOrder(_ lhs: PermitCapability, _ rhs: PermitCapability) -> Bool {
         let order = PermitOperation.allCases
-        if lhs.operation != rhs.operation {
-            return (order.firstIndex(of: lhs.operation) ?? order.endIndex)
-                < (order.firstIndex(of: rhs.operation) ?? order.endIndex)
-        }
-        return lhs.route < rhs.route
+        return (order.firstIndex(of: lhs.operation) ?? order.endIndex)
+            < (order.firstIndex(of: rhs.operation) ?? order.endIndex)
     }
 
     private func capabilityList(_ capabilities: [PermitCapability], connection: PermitConnection,
@@ -589,19 +584,12 @@ struct ConnectionPermitView: View {
     private func capabilityChip(_ capability: PermitCapability, connection: PermitConnection,
                                 status: ConnectionVisualStatus) -> some View {
         let selected = selectedCapabilities[connection.id] == capability
-        let status = status.forCapability(capability)
         return Button {
             selectedCapabilities[connection.id] = selected ? nil : capability
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: operationSymbol(capability.operation))
                     .font(.system(size: 13, weight: .medium))
-                if !capability.route.isEmpty {
-                    Text(capability.route)
-                        .font(.caption.monospaced())
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
             }
             .padding(.horizontal, 9)
             .frame(minWidth: 35, minHeight: 25)
@@ -628,15 +616,9 @@ struct ConnectionPermitView: View {
 
     private func operationSymbol(_ operation: PermitOperation) -> String {
         switch operation {
-        case .read, .apiRead: "eye"
-        case .write, .apiWrite: "pencil"
+        case .read: "eye"
+        case .write: "pencil"
         case .ddl: "tablecells"
-        case .get: "arrow.down"
-        case .head: "list.bullet"
-        case .post: "plus"
-        case .put: "arrow.clockwise"
-        case .patch: "pencil"
-        case .delete: "trash"
         }
     }
 
@@ -660,10 +642,14 @@ struct ConnectionPermitView: View {
                     Text(grantSummary(grant)).foregroundStyle(.secondary)
                         .lineLimit(1)
                     Spacer(minLength: 4)
-                    if connection.group == .database || !grant.batch.isEmpty {
-                        ActionIconButton(title: "复制许可请求", symbol: "doc.on.doc") {
-                            copyRequest(grant, for: connection)
+                    if capability.operation == .read && [.mysql, .redis].contains(connection.target.kind) {
+                        ActionIconButton(title: "测试连接", symbol: testingGrant == grant.id ? "hourglass" : "bolt") {
+                            testConnection(connection, grant: grant)
                         }
+                        .disabled(testingGrant != nil || registry.pauseScope(for: connection) != nil || connection.credentialID == nil)
+                    }
+                    ActionIconButton(title: "复制许可请求", symbol: "doc.on.doc") {
+                        copyRequest(grant, for: connection)
                     }
                     Button("调整") {
                         editor = .grant(GrantEdit(connection: connection, original: grant))
@@ -680,6 +666,32 @@ struct ConnectionPermitView: View {
         .controlSize(.small)
         .padding(8)
         .background(Palette.paper, in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func testConnection(_ connection: PermitConnection, grant: PermitGrant) {
+        testingGrant = grant.id
+        let alias = connection.alias
+        let purpose = grant.purpose
+        Task {
+            let message = await Task.detached {
+                do {
+                    _ = try PermitServiceClient().probe(connection: alias, purpose: purpose)
+                    return "连接成功。"
+                } catch let error as DatabaseReadError {
+                    switch error.code {
+                    case "mysql_driver_unavailable": return "请安装 MySQL 客户端库（brew install mysql-client），然后重启 Komo。"
+                    case "redis_driver_unavailable": return "请安装 Redis 客户端库（brew install hiredis），然后重启 Komo。"
+                    case "service_unavailable": return "本机许可服务不可用。"
+                    case "connection_failed": return "无法连接，请检查地址、数据库、账号和凭据。"
+                    default: return "请检查读许可、暂停状态和凭据。"
+                    }
+                } catch {
+                    return "连接测试失败。"
+                }
+            }.value
+            testingGrant = nil
+            probeMessage = message
+        }
     }
 
     private func grantSummary(_ grant: PermitGrant) -> String {
@@ -702,25 +714,24 @@ struct ConnectionPermitView: View {
     private func connectionDetail(_ connection: PermitConnection, current: [PermitGrant], history: [PermitGrant],
                                   now: Date, hasCredential: Bool) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            if connection.group == .database || current.count > 1 {
-                HStack {
-                    if connection.group == .database { Text("连接资料").font(.subheadline.weight(.semibold)) }
-                    Spacer()
-                    if current.count > 1 {
-                        Button("收回全部授权", role: .destructive) {
-                            pendingRevoke = RevokeRequest(connection: connection, grants: current)
-                        }
-                        .controlSize(.small)
+            HStack {
+                Text("连接资料").font(.subheadline.weight(.semibold))
+                Spacer()
+                ActionIconButton(title: "删除连接", symbol: "trash", tint: .red) {
+                    pendingDelete = connection
+                }
+                if current.count > 1 {
+                    Button("收回全部授权", role: .destructive) {
+                        pendingRevoke = RevokeRequest(connection: connection, grants: current)
                     }
+                    .controlSize(.small)
                 }
             }
-            if connection.group == .database {
-                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 5) {
-                    detailRow("访问地址", value: connection.target.address)
-                    detailRow("数据库", value: connection.target.resource)
-                    detailRow("账号", value: connection.target.account)
-                    detailRow("钥匙串凭据", value: hasCredential ? "已登记" : "待登记")
-                }
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 5) {
+                detailRow("访问地址", value: connection.target.address)
+                detailRow(connection.target.resourceLabel, value: connection.target.resource)
+                detailRow("账号", value: connection.target.account)
+                detailRow("钥匙串凭据", value: hasCredential ? "已登记" : "待登记")
             }
             if !history.isEmpty {
                 DisclosureGroup("授权历史") {
@@ -743,10 +754,6 @@ struct ConnectionPermitView: View {
         }
     }
 
-    private func grantLabel(_ grant: PermitGrant) -> String {
-        grant.route.isEmpty ? grant.operation.label : "\(grant.operation.label) \(grant.route)"
-    }
-
     private func historyRow(_ grant: PermitGrant, for connection: PermitConnection, now: Date) -> some View {
         let status: String
         if grant.revokedAt != nil { status = "已收回或替换" }
@@ -757,7 +764,7 @@ struct ConnectionPermitView: View {
 
         return HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(grantLabel(grant)).fontWeight(.medium)
+                Text(grant.operation.label).fontWeight(.medium)
                 Text(grant.purpose)
                 Text("授权于 \(grant.grantedAt.formatted())").foregroundStyle(.secondary)
                 Text("有效至 \(grant.expiresAt.formatted())").foregroundStyle(.secondary)
@@ -816,6 +823,16 @@ struct ConnectionPermitView: View {
         _ = persist(updated)
     }
 
+    private func deleteConnection(_ connection: PermitConnection) {
+        var updated = registry
+        guard updated.deleteConnection(connection.id), persist(updated) else { return }
+        expandedConnections.remove(connection.id)
+        selectedCapabilities.removeValue(forKey: connection.id)
+        if let id = connection.credentialID, !updated.referencesCredential(id) {
+            removeKeychainItem(id)
+        }
+    }
+
     private func saveConnection(_ draft: PermitConnection, secret: String, removeCredential: Bool) -> Bool {
         guard !registry.connections.contains(where: { $0.alias == draft.alias && $0.id != draft.id }) else {
             errorMessage = "连接代号已存在。"
@@ -851,7 +868,7 @@ struct ConnectionPermitView: View {
             return false
         }
         expandedConnections.insert(connection.id)
-        if let priorID = previous?.credentialID, priorID != connection.credentialID {
+        if let priorID = previous?.credentialID, priorID != connection.credentialID, !updated.referencesCredential(priorID) {
             removeKeychainItem(priorID)
         }
         return true
@@ -899,27 +916,36 @@ private struct ConnectionPermitEditor: View {
                     set: { draft.displayName = $0 }
                 ), prompt: Text(defaultName.isEmpty ? "例如：测试库" : defaultName))
                 TextField("连接代号", text: $draft.alias, prompt: Text("小写字母、数字、- 或 _"))
-                if draft.group == .database {
-                    Picker("类型", selection: $draft.target.kind) {
-                        ForEach(ConnectionKind.allCases.filter { $0 != .api }) { Text($0.label).tag($0) }
+                Picker("类型", selection: $draft.target.kind) {
+                    ForEach(ConnectionKind.allCases) { Text($0.label).tag($0) }
+                }
+                .onChange(of: draft.target.kind) { previous, kind in
+                    guard previous != kind else { return }
+                    if kind == .redis || previous == .redis {
+                        draft.target.resource = kind.newTarget.resource
+                        draft.target.account = kind.newTarget.account
                     }
-                    TextField("访问地址", text: $draft.target.address, prompt: Text("主机或主机:端口"))
-                    TextField("数据库", text: $draft.target.resource)
-                    TextField("账号", text: $draft.target.account)
-                    if !original.alias.isEmpty && original.target != draft.target {
-                        Text("变更目标后，原有授权失效，须重新登记凭据。")
-                            .foregroundStyle(.secondary)
-                    }
+                    secret = ""
+                }
+                TextField("访问地址", text: $draft.target.address,
+                          prompt: Text("主机或主机:\(String(draft.target.kind.defaultPort))"))
+                TextField(draft.target.resourceLabel, text: $draft.target.resource)
+                TextField(draft.target.kind == .redis ? "ACL 用户" : "账号", text: $draft.target.account)
+                if draft.target.kind == .redis {
+                    Text("库编号填非负整数。仅使用密码时，用户填 default。试连使用普通 TCP，仅适用于可信网络。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if !original.alias.isEmpty && original.target != draft.target {
+                    Text("变更目标后，原有授权失效，须重新登记凭据。")
+                        .foregroundStyle(.secondary)
                 }
             }
-            if draft.group == .database {
-                Section("本机钥匙串") {
-                    SecureField("新凭据", text: $secret, prompt: Text("密码或令牌"))
-                        .disabled(removeCredential || !draft.target.isComplete)
-                    if original.credentialID != nil {
-                        Toggle("移除已登记凭据", isOn: $removeCredential)
-                            .disabled(!secret.isEmpty)
-                    }
+            Section("本机钥匙串") {
+                SecureField("新凭据", text: $secret, prompt: Text("密码或令牌"))
+                    .disabled(removeCredential || !draft.target.isComplete)
+                if original.credentialID != nil {
+                    Toggle("移除已登记凭据", isOn: $removeCredential)
+                        .disabled(!secret.isEmpty)
                 }
             }
             if let errorMessage {
@@ -942,7 +968,7 @@ private struct ConnectionPermitEditor: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 500, height: draft.group == .api ? 220 : 450)
+        .frame(width: 500, height: draft.target.kind == .redis ? 500 : 460)
     }
 }
 
@@ -954,9 +980,7 @@ private struct ConnectionGrantEditor: View {
     @Binding var errorMessage: String?
     let onSave: (PermitGrant) -> Void
     @State private var operation: PermitOperation
-    private let legacyRoute: String
     @State private var purpose: String
-    private let legacyBatch: String
     @State private var draftID = UUID()
     @State private var expiresAt: Date
 
@@ -967,17 +991,14 @@ private struct ConnectionGrantEditor: View {
         capability = original?.capability
         _errorMessage = errorMessage
         self.onSave = onSave
-        _operation = State(initialValue: original?.operation ?? (connection.group == .database ? .read : .apiRead))
-        legacyRoute = original?.route ?? ""
+        _operation = State(initialValue: original?.operation ?? .read)
         _purpose = State(initialValue: original?.purpose ?? "")
-        legacyBatch = original?.batch ?? ""
         _expiresAt = State(initialValue: original?.expiresAt ?? Date.now.addingTimeInterval(3600))
     }
 
     private var grant: PermitGrant {
         PermitGrant(id: draftID, connectionID: connection.id, targetRevision: connection.targetRevision,
-                    operation: operation, route: operation.usesHTTPRoute ? legacyRoute : "", purpose: purpose,
-                    batch: operation.usesHTTPRoute ? legacyBatch : "",
+                    operation: operation, purpose: purpose,
                     source: "本机手动授权", expiresAt: expiresAt, grantedAt: .now)
     }
 
@@ -987,14 +1008,14 @@ private struct ConnectionGrantEditor: View {
                 if let capability {
                     LabeledContent("能力", value: capability.label)
                 } else {
-                    let picker = Picker("能力", selection: $operation) {
-                        ForEach(connection.group == .api ? [PermitOperation.apiRead, .apiWrite] : [.read, .write, .ddl]) {
+                    Picker("能力", selection: $operation) {
+                        ForEach(connection.target.kind.operations) {
                             Text($0.label).tag($0)
                         }
                     }
-                    if connection.group == .api { picker.pickerStyle(.segmented) } else { picker }
+                    .pickerStyle(.segmented)
                 }
-                TextField(connection.group == .database ? "口令" : "用途", text: $purpose)
+                TextField("口令", text: $purpose)
                 DatePicker("有效至", selection: $expiresAt)
                 if !isEditing && !connection.isEnabled(grant.capability) {
                     Text("这项能力此前已停用，保存后只启用本次填写的范围。")
@@ -1020,6 +1041,6 @@ private struct ConnectionGrantEditor: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 500, height: connection.group == .api ? 280 : 450)
+        .frame(width: 500, height: 300)
     }
 }

@@ -76,7 +76,7 @@ struct DatabaseRead {
         return rows
     }
 
-    private func authorizedConnection(_ request: PermitRequest) throws -> PermitConnection {
+    func authorizedConnection(_ request: PermitRequest) throws -> PermitConnection {
         guard let registry = try? file.load() else { throw DatabaseReadError("local_state_unavailable") }
         let decision = registry.decision(for: request, at: Date(), credentialExists: credentialExists)
         guard decision == .allowed else { throw DatabaseReadError(decision.rawValue) }
@@ -86,7 +86,7 @@ struct DatabaseRead {
         return registered
     }
 
-    private func revalidate(_ original: PermitConnection, request: PermitRequest) throws {
+    func revalidate(_ original: PermitConnection, request: PermitRequest) throws {
         let latest = try authorizedConnection(request)
         guard latest.id == original.id, latest.targetRevision == original.targetRevision,
               latest.target == original.target, latest.credentialID == original.credentialID else {

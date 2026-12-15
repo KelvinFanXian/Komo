@@ -44,6 +44,71 @@ final class KomoMCPTests: XCTestCase {
         XCTAssertEqual(credentialReads, 1)
     }
 
+    func testProbeUsesReadPermissionAndRechecksBeforeContact() throws {
+        for kind in [ConnectionKind.mysql, .redis] {
+            let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let file = PermitFile(directory: directory)
+            var target = kind.newTarget
+            target.address = "example.invalid"
+            if kind == .mysql { target.account = "reader"; target.resource = "sample" }
+            let connection = PermitConnection(alias: "sample", target: target, credentialID: UUID())
+            var registry = PermitRegistry()
+            registry.connections = [connection]
+            registry.grants = [PermitGrant(connectionID: connection.id, targetRevision: connection.targetRevision,
+                                          operation: .read, purpose: "check", source: "test",
+                                          expiresAt: Date().addingTimeInterval(300), grantedAt: Date().addingTimeInterval(-5))]
+            registry = try file.save(registry)
+            var reads = 0
+            let database = DatabaseRead(file: file, credentialExists: { _ in true }, readCredential: { _ in
+                reads += 1
+                return "fixture"
+            })
+            var attempts = 0
+            let connect: DatabaseRead.Probe = { received, _, check in
+                try check()
+                XCTAssertEqual(received, target)
+                attempts += 1
+            }
+            XCTAssertThrowsError(try database.probe(connection: "sample", purpose: "other", connect: connect))
+            XCTAssertEqual(reads, 0)
+            let reply = try database.probe(connection: "sample", purpose: "check", connect: connect)
+            XCTAssertEqual(reply["connected"] as? Bool, true)
+            XCTAssertEqual(Set(reply.keys), ["decision", "connected"])
+            XCTAssertThrowsError(try database.probe(connection: "sample", purpose: "check") { _, _, check in
+                registry.setAllPaused(true)
+                _ = try file.save(registry)
+                try check()
+                attempts += 1
+            }) { XCTAssertEqual(($0 as? DatabaseReadError)?.code, "paused") }
+            XCTAssertEqual(attempts, 1)
+        }
+    }
+
+    func testMCPProbeForwardsNoSQLAndFailsClosedWhenOffline() throws {
+        let directory = "/private/tmp/" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let client = PermitServiceClient(directory: directory)
+        func call(_ args: [String: String]) throws -> [String: Any] {
+            let request = try JSONSerialization.data(withJSONObject: [
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": ["name": "database_probe", "arguments": args]
+            ])
+            return try XCTUnwrap(KomoMCP.respond(request, runQuery: client.databaseRead, probe: client.probe))
+        }
+        let args = ["connection": "sample", "purpose": "check"]
+        let offline = try XCTUnwrap(call(args)["result"] as? [String: Any])
+        XCTAssertEqual(offline["isError"] as? Bool, true)
+        let service = try PermitService(directory: directory, probe: { alias, purpose in
+            guard alias == "sample", purpose == "check" else { throw DatabaseReadError("no_valid_grant") }
+            return ["decision": "allowed", "connected": true]
+        })
+        defer { withExtendedLifetime(service) {} }
+        let online = try XCTUnwrap(call(args)["result"] as? [String: Any])
+        XCTAssertEqual(online["isError"] as? Bool, false)
+        XCTAssertNotNil(try call(["connection": "sample", "purpose": "check", "sql": "SELECT 1"])["error"])
+    }
+
     private func call(purpose: String, database: DatabaseRead) throws -> String? {
         let request = try JSONSerialization.data(withJSONObject: [
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",

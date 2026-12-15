@@ -4,32 +4,50 @@ import Foundation
 import Security
 
 enum ConnectionKind: String, CaseIterable, Codable, Identifiable {
-    case postgresql, sqlServer, api
+    case postgresql, sqlServer, mysql, redis
 
     var id: Self { self }
+
+    var operations: [PermitOperation] {
+        self == .redis ? [.read, .write] : [.read, .write, .ddl]
+    }
+
+    var defaultPort: Int {
+        switch self {
+        case .postgresql: 5432
+        case .sqlServer: 1433
+        case .mysql: 3306
+        case .redis: 6379
+        }
+    }
+
+    var newTarget: ConnectionTarget {
+        self == .redis ? ConnectionTarget(kind: self, resource: "0", account: "default") : ConnectionTarget(kind: self)
+    }
 
     var label: String {
         switch self {
         case .postgresql: "PostgreSQL"
         case .sqlServer: "SQL Server"
-        case .api: "API"
+        case .mysql: "MySQL"
+        case .redis: "Redis"
         }
     }
 }
 
 enum PermitGroup: String, CaseIterable, Codable, Identifiable {
-    case database, api
+    case database, redis
 
     var id: Self { self }
 
     init(kind: ConnectionKind) {
-        self = kind == .api ? .api : .database
+        self = kind == .redis ? .redis : .database
     }
 
     var title: String {
         switch self {
-        case .database: "数据库"
-        case .api: "API"
+        case .database: "关系型数据库"
+        case .redis: "Redis"
         }
     }
 }
@@ -45,8 +63,6 @@ private struct PermitPauseSettings: Codable {
 
 enum PermitOperation: String, CaseIterable, Codable, Identifiable {
     case read, write, ddl
-    case apiRead = "api_read", apiWrite = "api_write"
-    case get = "GET", head = "HEAD", post = "POST", put = "PUT", patch = "PATCH", delete = "DELETE"
 
     var id: Self { self }
 
@@ -55,30 +71,16 @@ enum PermitOperation: String, CaseIterable, Codable, Identifiable {
         case .read: "数据库读"
         case .write: "数据库写"
         case .ddl: "DDL"
-        case .apiRead: "读"
-        case .apiWrite: "写"
-        default: rawValue
-        }
-    }
-
-    var isAPI: Bool { isAbstractAPI || usesHTTPRoute }
-    var isAbstractAPI: Bool { self == .apiRead || self == .apiWrite }
-
-    var usesHTTPRoute: Bool {
-        switch self {
-        case .get, .head, .post, .put, .patch, .delete: true
-        default: false
         }
     }
 }
 
 struct PermitCapability: Codable, Hashable, Identifiable {
     let operation: PermitOperation
-    var route = ""
 
     var id: Self { self }
 
-    var label: String { route.isEmpty ? operation.label : "\(operation.label) \(route)" }
+    var label: String { operation.label }
 }
 
 struct ConnectionTarget: Codable, Equatable {
@@ -88,17 +90,22 @@ struct ConnectionTarget: Codable, Equatable {
     var resource = ""
     var account = ""
 
+    var resourceLabel: String { kind == .redis ? "库编号" : "数据库" }
+
     var isComplete: Bool {
+        if kind == .redis {
+            guard let index = Int32(resource), index >= 0, String(index) == resource else { return false }
+        }
         guard [resource, account].allSatisfy({
-            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !$0.utf8.contains(0)
         }), !address.contains(where: \.isWhitespace) else { return false }
-        let locator = kind == .api ? address : "database://\(address)"
+        let locator = "database://\(address)"
         guard let parts = URLComponents(string: locator), let host = parts.host, !host.isEmpty,
               parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil else {
             return false
         }
         if let port = parts.port, !(1...65535).contains(port) { return false }
-        return kind == .api ? ["https", "http"].contains(parts.scheme?.lowercased() ?? "") : parts.path.isEmpty
+        return parts.path.isEmpty && !address.hasSuffix(":") && !host.contains(",") && !host.contains("/")
     }
 }
 
@@ -138,7 +145,7 @@ struct PermitConnection: Codable, Identifiable {
     }
 
     var group: PermitGroup { PermitGroup(kind: target.kind) }
-    var canAuthorize: Bool { group == .api || target.isComplete }
+    var canAuthorize: Bool { target.isComplete }
 
     var displayTitle: String {
         if let name = displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty { return name }
@@ -148,7 +155,7 @@ struct PermitConnection: Codable, Identifiable {
     var isValid: Bool {
         !alias.isEmpty && alias.utf8.count <= 64 && alias.utf8.allSatisfy {
             (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
-        } && (target.isComplete || (credentialID == nil && (group == .api || importedAuthorization != nil)))
+        } && (target.isComplete || (credentialID == nil && importedAuthorization != nil))
     }
 }
 
@@ -165,20 +172,20 @@ struct PermitGrant: Codable, Identifiable {
     let grantedAt: Date
     var revokedAt: Date?
 
-    var capability: PermitCapability { PermitCapability(operation: operation, route: route) }
+    var capability: PermitCapability { PermitCapability(operation: operation) }
 
     func isCurrent(for connection: PermitConnection, at date: Date) -> Bool {
+        connection.target.kind.operations.contains(operation) &&
         connectionID == connection.id && targetRevision == connection.targetRevision &&
         grantedAt <= date && date < expiresAt && revokedAt == nil
     }
 
     func request(for alias: String) -> PermitRequest {
-        PermitRequest(connection: alias, operation: operation, route: route.isEmpty ? nil : route,
-                      purpose: purpose, batch: operation.usesHTTPRoute && !batch.isEmpty ? batch : nil)
+        PermitRequest(connection: alias, operation: operation, purpose: purpose)
     }
 
     var isValid: Bool {
-        request(for: "").hasValidScope && !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        route.isEmpty && request(for: "").hasValidScope && !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && expiresAt > grantedAt
     }
 }
@@ -191,19 +198,7 @@ struct PermitRequest: Codable {
     var batch: String?
 
     var hasValidScope: Bool {
-        guard !purpose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        let route = route ?? ""
-        // Older database requests can still carry a batch. Only legacy HTTP permits use it.
-        if !operation.isAPI { return route.isEmpty }
-        if operation.usesHTTPRoute {
-            guard route.hasPrefix("/"), !route.hasPrefix("//"),
-                  !route.contains(where: { $0.isWhitespace || $0 == "?" || $0 == "#" }) else { return false }
-        } else if !route.isEmpty {
-            return false
-        }
-        let batch = batch ?? ""
-        return batch.isEmpty || (operation.usesHTTPRoute &&
-            !batch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        (route ?? "").isEmpty && !purpose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }
 
@@ -213,7 +208,6 @@ enum PermitDecision: String, Codable {
     case unknownConnection = "unknown_connection"
     case paused
     case incompleteTarget = "incomplete_target"
-    case apiScopeRequired = "api_scope_required"
     case wrongOperation = "wrong_operation"
     case noGrant = "no_valid_grant"
     case disabledCapability = "capability_disabled"
@@ -223,7 +217,7 @@ enum PermitDecision: String, Codable {
 }
 
 struct PermitRegistry: Codable {
-    fileprivate static let currentVersion = 3
+    static let currentVersion = 4
     fileprivate(set) var version = Self.currentVersion
     var revision: UUID?
     var connections: [PermitConnection] = []
@@ -292,13 +286,23 @@ struct PermitRegistry: Codable {
         return revoked
     }
 
+    mutating func deleteConnection(_ id: UUID) -> Bool {
+        guard let index = connections.firstIndex(where: { $0.id == id }) else { return false }
+        connections.remove(at: index)
+        grants.removeAll { $0.connectionID == id }
+        return true
+    }
+
+    func referencesCredential(_ id: UUID) -> Bool {
+        connections.contains { $0.credentialID == id }
+    }
+
     mutating func applyGrant(_ grant: PermitGrant, replacing previousID: UUID?, at date: Date,
                              enablingCapability: Bool = false) -> Bool {
         guard let index = connections.firstIndex(where: { $0.id == grant.connectionID }) else { return false }
         let connection = connections[index]
-        guard connection.target.isComplete || grant.operation.isAbstractAPI,
+        guard connection.target.isComplete, connection.target.kind.operations.contains(grant.operation),
               grant.isValid, grant.isCurrent(for: connection, at: date),
-              grant.operation.isAPI == (connection.group == .api),
               !grants.contains(where: { $0.id == grant.id }) else { return false }
         if let previousID, !revoke([previousID], for: connection, at: date) { return false }
         if enablingCapability && !connection.isEnabled(grant.capability) {
@@ -316,17 +320,14 @@ struct PermitRegistry: Codable {
             return .unknownConnection
         }
         guard pauseScope(for: connection) == nil else { return .paused }
-        guard connection.target.isComplete || (connection.group == .api && request.operation.isAbstractAPI) else {
-            return .incompleteTarget
-        }
-        guard request.operation.isAPI == (connection.target.kind == .api) else { return .wrongOperation }
-        let capability = PermitCapability(operation: request.operation, route: request.route ?? "")
+        guard connection.target.isComplete else { return .incompleteTarget }
+        guard connection.target.kind.operations.contains(request.operation) else { return .wrongOperation }
+        let capability = PermitCapability(operation: request.operation)
         guard grants.contains(where: {
             $0.isCurrent(for: connection, at: now) && $0.capability == capability &&
-            $0.purpose == request.purpose && (!request.operation.isAPI || $0.batch == (request.batch ?? ""))
+            $0.purpose == request.purpose
         }) else { return .noGrant }
         guard connection.isEnabled(capability) else { return .disabledCapability }
-        if request.operation.isAbstractAPI { return .apiScopeRequired }
         guard let credentialID = connection.credentialID, credentialExists(credentialID) else {
             return .missingCredential
         }
@@ -380,14 +381,48 @@ struct PermitFile {
                     throw PermitStorageError.invalidData
                 }
                 let key = Data(material.prefix(32))
-                _ = try decode(open(data, key: SymmetricKey(data: key)))
+                let secret = SymmetricKey(data: key)
+                let original = try open(data, key: secret)
+                let upgraded = try PermitRegistry.upgradedData(original)
+                _ = try decode(upgraded)
+                if upgraded != original { try replaceLegacy(upgraded, key: secret) }
                 if material.count == 64 { try keys.finishMigration(key) }
             } else {
-                _ = try decode(data)
+                let upgraded = try PermitRegistry.upgradedData(data)
+                _ = try decode(upgraded)
                 let key = try keys.prepare(legacy: data)
-                try persist(data, key: SymmetricKey(data: key))
-                try keys.finishMigration(key)
+                try replaceLegacy(upgraded, key: SymmetricKey(data: key)) {
+                    try keys.finishMigration(key)
+                }
             }
+            let backup = directory.appending(path: ".upgrade-backup")
+            if try validate(backup, type: S_IFREG, mode: 0o600), unlink(backup.path) != 0 {
+                throw PermitStorageError.writeFailed
+            }
+        }
+    }
+
+    // Keep the previous inode until both the vault and its key have been verified.
+    private func replaceLegacy(_ data: Data, key: SymmetricKey, finish: () throws -> Void = {}) throws {
+        let backup = directory.appending(path: ".upgrade-backup")
+        if try validate(backup, type: S_IFREG, mode: 0o600) {
+            // Retry after an interrupted upgrade only when the backup is the original inode.
+            var original = stat()
+            var saved = stat()
+            guard lstat(file.path, &original) == 0, lstat(backup.path, &saved) == 0,
+                  original.st_dev == saved.st_dev, original.st_ino == saved.st_ino else {
+                throw PermitStorageError.invalidData
+            }
+        } else {
+            guard link(file.path, backup.path) == 0 else { throw PermitStorageError.writeFailed }
+        }
+        do {
+            try persist(data, key: key)
+            guard try open(Data(contentsOf: file), key: key) == data else { throw PermitStorageError.writeFailed }
+            try finish()
+        } catch {
+            guard rename(backup.path, file.path) == 0 else { throw PermitStorageError.writeFailed }
+            throw error
         }
     }
 
