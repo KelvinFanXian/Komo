@@ -135,6 +135,13 @@ struct KomoApp: App {
         }
         .defaultSize(width: 980, height: 690)
         .commands {
+            CommandGroup(before: .toolbar) {
+                Button(MonitorModule.services.title) { module = .services }
+                    .keyboardShortcut("1", modifiers: .command)
+                Button(MonitorModule.permissions.title) { module = .permissions }
+                    .keyboardShortcut("2", modifiers: .command)
+                Divider()
+            }
             SearchCommands(isServiceSelected: module == .services)
             CommandGroup(after: .toolbar) {
                 Button("刷新服务") { Task { await store.refresh() } }
