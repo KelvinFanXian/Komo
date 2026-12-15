@@ -45,16 +45,16 @@ enum KomoMCP {
             "properties": [
                 "kind": ["type": "string", "enum": ConnectionKind.allCases.map(\.rawValue)],
                 "config": field("工作目录内相对路径，支持静态 JSON、.env、properties 或简单 YAML"),
-                "accountKey": field("账号字段名，嵌套键用点分隔"),
-                "passwordEnv": field("程序读取密码的环境变量名，须以 PASSWORD、PASS、PWD 或 SECRET 结尾"),
+                "accountKey": field("账号字段名，嵌套键用点分隔。仅本机免密 Redis 可省略，默认 default"),
+                "passwordEnv": field("仅本机免密 Redis 省略此项。其他数据源必须提供以 PASSWORD、PASS、PWD 或 SECRET 结尾的密码环境变量名"),
                 "urlKey": field("不含账号和密码的数据库 URL 或 JDBC URL 字段名，与分项字段二选一"),
                 "hostKey": field("主机字段名，分项方式必填"),
                 "portKey": field("端口字段名，省略时用数据库默认端口"),
-                "resourceKey": field("数据库名或 Redis 库编号的字段名，分项方式必填"),
+                "resourceKey": field("数据库名或 Redis 库编号字段名，分项方式必填。本机免密 Redis 省略时用 0"),
                 "connection": field("可选连接代号，仅用于消除同目标歧义，仍须匹配目标"),
                 "purpose": field("仅覆盖该数据源的程序口令")
             ] as [String: Any],
-            "required": ["kind", "config", "accountKey", "passwordEnv"]
+            "required": ["kind", "config"]
         ]
         var properties: [String: Any] = [
             "directory": field("项目工作目录绝对路径"),
@@ -68,8 +68,8 @@ enum KomoMCP {
         return [
             "name": launch ? "program_run" : "program_check",
             "description": launch
-                ? "启动用户指定的本机项目程序，任何语言。逐一核验程序运行许可，用户每次在 Komo 确认后注入密码。只返回启动 PID，不表示服务就绪。不得用于直接查库。"
-                : "仅核对项目配置中各数据源的程序运行许可，不启动、不获取密码、不试连。只传路径和字段名。",
+                ? "启动用户指定的本机项目程序。仅本机免密 Redis 时返回 launchLocally=true，由 Agent 按原方式直接启动，Komo 未启动进程。其他情况逐次确认后注入密码，返回 PID 不表示服务就绪。禁止借此查库。"
+                : "核对项目数据源，不启动、不获取密码、不试连。仅本机免密 Redis 时返回 launchLocally=true，无需 Komo 启动确认。",
             "inputSchema": ["type": "object", "additionalProperties": false, "properties": properties,
                             "required": launch ? ["directory", "sources", "command"] : ["directory", "sources"]] as [String: Any],
             "annotations": ["readOnlyHint": !launch, "destructiveHint": launch, "openWorldHint": launch]
@@ -126,9 +126,11 @@ enum KomoMCP {
                 "serverInfo": ["name": "Komo", "version": appVersion ?? "1.0.0"],
                 "instructions": """
                     Komo 只管理数据库。Git、GitHub 和普通 API 调用不查 Komo，不索要许可或口令。
-                    MySQL 和 Redis 仅在用户要求试连时用 database_probe，需要读许可。禁止用它执行查询。
+                    本机免密 Redis（仅 localhost、127.0.0.1、::1，排除代理和隧道）例外。Agent 可按用户要求直接免密访问，不查许可、不带认证、不跟随重定向。要求认证或目标不明时停止。
+                    只用本机免密 Redis 的程序由 Agent 正常启动，无需 Komo 确认。核验项目配置时，该源保留 kind、config 和目标键名，省略 passwordEnv、connection 和单项 purpose。launchLocally=true 表示尚未启动，用户要求启动时按原方式运行。
+                    以下规则适用于其他数据库。MySQL 和受管 Redis 仅在用户要求试连时用 database_probe，需要读许可。禁止用它执行查询。
                     数据库访问先由运行中的本机 Komo 核验许可。PostgreSQL 只读使用 database_read。
-                    Agent 通过程序访问时，仅在用户要求启动需要数据库的本机项目程序时用 program_run 传原启动参数和全部数据源的项目配置路径、字段名及密码变量名。只核验用 program_check。不得传连接值或凭据，不可用于直接查库。每次启动需用户在 Komo 确认，取消、超时或结果不明时不要自动重试。
+                    Agent 通过程序访问时，仅在用户要求启动需要数据库的本机项目程序时用 program_run 传原启动参数和全部数据源的项目配置路径、字段名及密码变量名。只核验用 program_check。不得传连接值或凭据，不可用于直接查库。混合项目仍须声明全部数据源，每次注入密码需用户在 Komo 确认，取消、超时或结果不明时不要自动重试。
                     用户提供的口令原样传入 purpose。Agent 直接访问默认 check，通过程序访问默认 program。程序的实际权限由数据库账号决定。许可被拒绝或工具不可用时停止并说明原因。
                     收到 service_unavailable 时停止并请用户确认 Komo 正在运行。收到 mcp_update_failed 时停止并请用户检查应用安装是否完整。禁止直接读取登记文件、钥匙串或自行连接数据库。
                     其他数据库操作只可通过 Komo permit check 核对许可，未提供执行工具时停止。

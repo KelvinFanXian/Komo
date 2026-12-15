@@ -32,16 +32,19 @@ struct ProgramRequest: Codable {
                 !CharacterSet.controlCharacters.contains($0) && $0.properties.generalCategory != .format
             }
         }
+        let variables = sources.compactMap(\.passwordEnv)
         var isDirectory: ObjCBool = false
         guard directory.hasPrefix("/"), clean(directory),
               FileManager.default.fileExists(atPath: directory, isDirectory: &isDirectory), isDirectory.boolValue,
               (1...16).contains(sources.count),
-              Set(sources.map(\.passwordEnv)).count == sources.count,
+              Set(variables).count == variables.count,
               sources.allSatisfy({ source in
-                  clean(source.config) && source.passwordEnv.wholeMatch(of: /[A-Za-z_][A-Za-z0-9_]{0,127}/) != nil &&
-                  ["PASSWORD", "PASS", "PWD", "SECRET"].contains(where: source.passwordEnv.uppercased().hasSuffix) &&
-                  !["DYLD_", "LD_"].contains(where: source.passwordEnv.uppercased().hasPrefix) &&
-                  source.passwordEnv != "PWD"
+                  guard clean(source.config) else { return false }
+                  if source.requestsLocalRedis { return source.connection == nil && source.purpose == nil }
+                  guard let variable = source.passwordEnv, source.accountKey != nil else { return false }
+                  return variable.wholeMatch(of: /[A-Za-z_][A-Za-z0-9_]{0,127}/) != nil &&
+                      ["PASSWORD", "PASS", "PWD", "SECRET"].contains(where: variable.uppercased().hasSuffix) &&
+                      !["DYLD_", "LD_"].contains(where: variable.uppercased().hasPrefix) && variable != "PWD"
               }) else { throw invalid }
         if let command {
             guard let executable = command.first, executable.hasPrefix("/"), command.count <= 128,
@@ -60,7 +63,13 @@ struct ProgramRequest: Codable {
 }
 
 struct ProgramLaunch {
-    private struct Binding: Equatable {
+    private enum Binding: Equatable {
+        case localRedis(ConnectionTarget)
+        case managed(Managed)
+    }
+
+    private struct Managed: Equatable {
+        let variable: String
         let id: UUID
         let revision: UUID
         let credential: UUID
@@ -85,9 +94,12 @@ struct ProgramLaunch {
 
     private func resolve(_ request: ProgramRequest, root: URL) throws -> [Binding] {
         let targets = try request.sources.map { try $0.target(in: root) }
+        if request.sources.allSatisfy(\.requestsLocalRedis) { return targets.map(Binding.localRedis) }
         guard let registry = try? database.file.load() else { throw DatabaseReadError("local_state_unavailable") }
         let now = Date()
         return try zip(request.sources, targets).map { source, target in
+            if source.requestsLocalRedis { return .localRedis(target) }
+            guard let variable = source.passwordEnv else { throw DatabaseReadError("invalid_request") }
             let matches = registry.connections.filter {
                 (source.connection == nil || $0.alias == source.connection) && $0.target.matchesProgram(target)
             }
@@ -101,8 +113,8 @@ struct ProgramLaunch {
             guard let id = record.credentialID, let grant = registry.grants.first(where: {
                 $0.operation == .program && $0.purpose == purpose && !$0.isPaused && $0.isCurrent(for: record, at: now)
             }) else { throw DatabaseReadError("no_valid_grant") }
-            return Binding(id: record.id, revision: record.targetRevision, credential: id, alias: record.alias,
-                           target: record.target, grant: grant.id)
+            return .managed(Managed(variable: variable, id: record.id, revision: record.targetRevision,
+                                    credential: id, alias: record.alias, target: record.target, grant: grant.id))
         }
     }
 
@@ -118,11 +130,21 @@ struct ProgramLaunch {
                  spawn: (Review, [String: String]) throws -> Int32 = ProgramLaunch.start) throws -> [String: Any] {
         let root = try request.validate()
         let bindings = try resolve(request, root: root)
+        // With no credentials to deliver the caller uses its normal execution context.
+        // Never turn the desktop service into an unconfirmed arbitrary process launcher.
+        if request.sources.allSatisfy(\.requestsLocalRedis) {
+            return ["decision": "allowed", "count": bindings.count, "launchLocally": true]
+        }
         guard let command = request.command else { return ["decision": "allowed", "count": bindings.count] }
         let executable = try executableID(command[0])
         let mappings = zip(request.sources, bindings).map { source, binding in
-            let target = binding.target
-            return "\(binding.alias) · \(target.kind.label) · \(target.address) · \(target.resource) · \(target.account)\n\(source.config) → \(source.passwordEnv)"
+            switch binding {
+            case .localRedis(let target):
+                return "本机免密 Redis · \(target.address) · \(target.resource)\n\(source.config) · 不注入密码"
+            case .managed(let item):
+                let target = item.target
+                return "\(item.alias) · \(target.kind.label) · \(target.address) · \(target.resource) · \(target.account)\n\(source.config) → \(item.variable)"
+            }
         }
         let review = Review(command: command, directory: root.path, mappings: mappings)
         guard confirm(review) else { throw DatabaseReadError("launch_not_confirmed") }
@@ -134,10 +156,10 @@ struct ProgramLaunch {
         }
         try revalidate()
         var secrets = [String: String]()
-        for (source, binding) in zip(request.sources, bindings) {
+        for case .managed(let binding) in bindings {
             guard let value = try? database.readCredential(binding.credential),
                   !value.isEmpty, !value.utf8.contains(0) else { throw DatabaseReadError("credential_unavailable") }
-            secrets[source.passwordEnv] = value
+            secrets[binding.variable] = value
         }
         try revalidate()
         guard let pid = try? spawn(review, secrets), pid > 0 else { throw DatabaseReadError("launch_failed") }

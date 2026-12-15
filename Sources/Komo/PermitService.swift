@@ -36,6 +36,11 @@ struct PermitServiceClient {
         let reply = try send(.program(request))
         guard let code = reply["decision"] as? String else { throw IPC.unavailable }
         guard code == "allowed" else { throw DatabaseReadError(code) }
+        if reply["launchLocally"] as? Bool == true {
+            guard !request.sources.isEmpty, request.sources.allSatisfy(\.requestsLocalRedis),
+                  reply["pid"] == nil, reply["count"] as? Int == request.sources.count else { throw IPC.unavailable }
+            return ["decision": code, "count": request.sources.count, "launchLocally": true]
+        }
         if request.command != nil {
             guard let pid = reply["pid"] as? Int, pid > 0 else { throw IPC.unavailable }
             return ["decision": code, "pid": pid]

@@ -60,6 +60,25 @@ final class ServiceDiscoveryTests: XCTestCase {
         XCTAssertNil(JavaProcessParser.identity("Mon Nov 30 08:44:11 2026     java -version"))
     }
 
+    func testJavaLaunchedFromParentUsesJarWorktree() throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let project = base.appendingPathComponent("api project", isDirectory: true)
+        let folder = project.appendingPathComponent("target", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let jar = folder.appendingPathComponent("server.jar")
+        try Data().write(to: jar)
+        let gitRoot: (String) -> String? = { path in
+            path == folder.resolvingSymlinksInPath().path ? project.path : nil
+        }
+        for path in [jar.path, "api project/target/server.jar"] {
+            XCTAssertEqual(ServiceScanner.worktree(cwd: base.path, jarPath: path, gitRoot: gitRoot), project.path)
+        }
+        XCTAssertNil(ServiceScanner.worktree(cwd: base.path, jarPath: "api project/target/missing.jar", gitRoot: gitRoot))
+        XCTAssertNil(ServiceScanner.worktree(cwd: base.path, jarPath: nil, gitRoot: gitRoot))
+        XCTAssertEqual(ServiceScanner.worktree(cwd: base.path, jarPath: jar.path) { $0 }, base.path)
+    }
+
     func testNonListeningJavaStopRequiresSameLaunchIdentityAndState() {
         let identity = JavaProcessIdentity(startedAt: "Mon Nov 30 08:44:11 2026",
                                            launchCommand: "java -jar /tmp/server.jar",

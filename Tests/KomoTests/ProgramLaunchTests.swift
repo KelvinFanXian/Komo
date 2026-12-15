@@ -54,6 +54,135 @@ final class ProgramLaunchTests: XCTestCase {
         }) { XCTAssertEqual(($0 as? DatabaseReadError)?.code, code) }
     }
 
+    private func localSource(_ host: String = "localhost") throws -> ProgramSource {
+        try "REDIS_HOST=\(host)\n".write(to: root.appending(path: ".env"), atomically: true, encoding: .utf8)
+        return ProgramSource(kind: .redis, config: ".env", hostKey: "REDIS_HOST")
+    }
+
+    func testOnlyLocalRedisReturnsToCallerWithoutConfirmationOrCredentials() throws {
+        registry.connections = []
+        registry.grants = []
+        registry = try file.save(registry)
+        for host in ["localhost", "LOCALHOST", "127.0.0.1", "::1", "[::1]"] {
+            let source = try localSource(host)
+            let target = try source.target(in: root.resolvingSymlinksInPath())
+            XCTAssertEqual(target.resource, "0")
+            XCTAssertEqual(target.account, "default")
+            for command in [nil, ["/usr/bin/true"]] {
+                let input = ProgramRequest(directory: root.path, sources: [source, source], command: command)
+                let decoded = try ProgramRequest.decode(JSONEncoder().encode(input), launch: command != nil)
+                let result = try runner.perform(decoded) { _, _ in XCTFail("Desktop must not launch"); return 1 }
+                XCTAssertEqual(result["decision"] as? String, "allowed")
+                XCTAssertEqual(result["launchLocally"] as? Bool, true)
+                XCTAssertEqual(result["count"] as? Int, 2)
+                XCTAssertNil(result["pid"])
+            }
+        }
+        XCTAssertEqual(approvals + reads, 0)
+    }
+
+    func testLocalRedisMixedWithManagedSourcesKeepsConfirmationAndPause() throws {
+        let local = try localSource()
+        let db = request.sources[0]
+        request = ProgramRequest(directory: root.path, sources: [local, db], command: ["/usr/bin/true"])
+        denied("launch_not_confirmed", using: ProgramLaunch(database: runner.database, confirm: { _ in false }))
+        XCTAssertEqual(reads, 0)
+        let result = try runner.perform(request) { review, env in
+            XCTAssertTrue(review.mappings[0].contains("不注入密码"))
+            XCTAssertEqual(Set(env.keys), ["DB_PASSWORD"])
+            return 12
+        }
+        XCTAssertNil(result["launchLocally"])
+        XCTAssertEqual(result["pid"] as? Int32, 12)
+        XCTAssertEqual(approvals, 1)
+        XCTAssertEqual(reads, 1)
+        registry.grants[0].pausedAt = .now
+        registry = try file.save(registry)
+        denied("paused")
+        XCTAssertEqual(approvals, 1)
+        XCTAssertEqual(reads, 1)
+    }
+
+    func testLocalRedisRejectsRemoteTargetsCredentialsAndOtherEngines() throws {
+        for host in ["redis.example", "localhost.example", "0.0.0.0", "127.0.0.1:6379", "::2", "localhost@other",
+                     "localhost\nREDIS_PASSWORD=fixture", "localhost\nREDIS_USER=other"] {
+            request = ProgramRequest(directory: root.path, sources: [try localSource(host)])
+            denied("invalid_target_config")
+        }
+        for kind in [ConnectionKind.postgresql, .sqlServer, .mysql] {
+            request = ProgramRequest(directory: root.path, sources: [
+                ProgramSource(kind: kind, config: ".env", hostKey: "REDIS_HOST")])
+            denied("invalid_request")
+        }
+        var local = try localSource()
+        local.connection = "cache"
+        request = ProgramRequest(directory: root.path, sources: [local])
+        denied("invalid_request")
+        XCTAssertEqual(approvals + reads, 0)
+    }
+
+    func testLocalRedisURLAndNestedPasswordFields() throws {
+        let path = root.appending(path: "cache.json")
+        let source = ProgramSource(kind: .redis, config: "cache.json", urlKey: "cache.url")
+        request = ProgramRequest(directory: root.path, sources: [source])
+        for url in ["redis://localhost", "redis://[::1]:6380/2", "redis://127.0.0.1/0"] {
+            try JSONSerialization.data(withJSONObject: ["cache": ["url": url, "password": ""]]).write(to: path)
+            XCTAssertEqual(try runner.perform(request)["launchLocally"] as? Bool, true)
+        }
+        for url in ["redis://localhost.other/0", "redis://redis.example/0", "redis://default:fixture@localhost/0",
+                    "redis://localhost/0?password=x", "redis://localhost:99999", "redis://localhost/-1"] {
+            try JSONSerialization.data(withJSONObject: ["cache": ["url": url]]).write(to: path)
+            denied("invalid_target_config")
+        }
+        try JSONSerialization.data(withJSONObject: ["cache": ["url": "redis://localhost", "password": "fixture"]]).write(to: path)
+        denied("invalid_target_config")
+        XCTAssertEqual(approvals + reads, 0)
+    }
+
+    func testManagedLoopbackRedisNeverFallsBackToLocalAfterDenial() throws {
+        request = ProgramRequest(directory: root.path, sources: [request.sources[1]], command: ["/usr/bin/true"])
+        registry.grants[1].pausedAt = .now
+        registry = try file.save(registry)
+        denied("paused")
+        XCTAssertEqual(approvals + reads, 0)
+    }
+
+    func testMixedLocalRedisIsRecheckedBeforeReadingManagedPassword() throws {
+        request = ProgramRequest(directory: root.path, sources: [request.sources[0], try localSource()],
+                                 command: ["/usr/bin/true"])
+        let change = ProgramLaunch(database: runner.database, confirm: { _ in
+            _ = try? self.localSource("other.example")
+            return true
+        })
+        denied("invalid_target_config", using: change)
+        XCTAssertEqual(reads, 0)
+    }
+
+    func testMCPForwardsPasswordlessSourceAndReturnsExplicitLocalLaunch() throws {
+        let client = PermitServiceClient(directory: root.appending(path: "sock").path)
+        let testFile = try XCTUnwrap(file)
+        let service = try PermitService(directory: client.directory, program: { input in
+            let database = DatabaseRead(file: testFile, credentialExists: { _ in false },
+                                        readCredential: { _ in throw DatabaseReadError("unexpected_credential") })
+            return try ProgramLaunch(database: database, confirm: { _ in false }).perform(input) { _, _ in
+                XCTFail("no app process"); return 1
+            }
+        })
+        defer { withExtendedLifetime(service) {} }
+        let source = try localSource()
+        for tool in ["program_check", "program_run"] {
+            let input = ProgramRequest(directory: root.path, sources: [source],
+                                       command: tool == "program_run" ? ["/usr/bin/true"] : nil)
+            let args = try JSONSerialization.jsonObject(with: JSONEncoder().encode(input))
+            let data = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 1,
+                "method": "tools/call", "params": ["name": tool, "arguments": args]])
+            let reply = KomoMCP.respond(data, runQuery: client.databaseRead, program: client.program)
+            let result = try XCTUnwrap((reply?["result"] as? [String: Any])?["structuredContent"] as? [String: Any])
+            XCTAssertEqual(result["launchLocally"] as? Bool, true)
+            XCTAssertEqual(Set(result.keys), ["decision", "count", "launchLocally"])
+        }
+    }
+
     func testProgramHasSeparateControlsAndPauseState() {
         for kind in ConnectionKind.allCases {
             XCTAssertEqual(kind.directOperations, kind == .redis ? [.read, .write] : [.read, .write, .ddl])

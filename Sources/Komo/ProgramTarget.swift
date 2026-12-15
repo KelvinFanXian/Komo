@@ -4,14 +4,18 @@ import Foundation
 struct ProgramSource: Codable {
     let kind: ConnectionKind
     let config: String
-    let accountKey: String
-    let passwordEnv: String
+    var accountKey: String?
+    var passwordEnv: String?
     var urlKey: String?
     var hostKey: String?
     var portKey: String?
     var resourceKey: String?
     var connection: String?
     var purpose: String?
+
+    // An omitted password variable requests a local, credential-free Redis source.
+    // Never fall back to this path after a managed connection is denied.
+    var requestsLocalRedis: Bool { kind == .redis && passwordEnv == nil }
 
     func target(in root: URL) throws -> ConnectionTarget {
         let invalid = DatabaseReadError("invalid_target_config")
@@ -28,6 +32,31 @@ struct ProgramSource: Codable {
                   !value.contains("$"), value.rangeOfCharacter(from: .controlCharacters) == nil else { throw invalid }
             return value
         }
+        if requestsLocalRedis {
+            guard connection == nil, purpose == nil, let key = urlKey ?? hostKey,
+                  !config.hasRedisAuthentication(near: key),
+                  try accountKey.map(field) ?? "default" == "default" else { throw invalid }
+            let address: String
+            let index: String
+            if let urlKey {
+                guard hostKey == nil, portKey == nil, resourceKey == nil,
+                      let url = try field(urlKey).wholeMatch(of: /rediss?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:[0-9]{1,5})?(?:\/([0-9]*))?/.ignoresCase())
+                else { throw invalid }
+                address = String(url.1) + String(url.2 ?? "")
+                index = url.3.flatMap { $0.isEmpty ? nil : String($0) } ?? "0"
+            } else {
+                let host = try field(key).lowercased()
+                guard ["localhost", "127.0.0.1", "::1", "[::1]"].contains(host) else { throw invalid }
+                let port = try portKey.map(field) ?? "6379"
+                guard port.wholeMatch(of: /[0-9]{1,5}/) != nil else { throw invalid }
+                address = (host == "::1" ? "[::1]" : host) + ":" + port
+                index = try resourceKey.map(field) ?? "0"
+            }
+            let target = ConnectionTarget(kind: .redis, address: address, resource: index, account: "default")
+            guard target.isComplete else { throw invalid }
+            return target
+        }
+        guard let accountKey, passwordEnv != nil else { throw invalid }
         let account = try field(accountKey)
         let address: String
         let resource: String
@@ -134,6 +163,22 @@ private struct TargetFields {
                     throw DatabaseReadError("invalid_target_config")
                 }
             }
+        }
+    }
+
+    // Reject non-empty authentication fields in the same section or environment prefix.
+    // Do not expand placeholders or include their contents in an error.
+    func hasRedisAuthentication(near key: String) -> Bool {
+        let name = key.lowercased()
+        let prefix = name.lastIndex(where: { "._-".contains($0) }).map { String(name[...$0]) } ?? ""
+        let auth = ["password", "passwd", "pwd", "pass", "secret", "token", "auth", "requirepass"]
+        return values.contains { field, value in
+            guard !value.isEmpty else { return false }
+            let field = field.lowercased()
+            let leaf = field.hasPrefix(prefix) ? String(field.dropFirst(prefix.count)) : field
+            if ["username", "user"].contains(leaf) { return value != "default" }
+            return auth.contains(leaf) || field == "rediscli_auth" ||
+                auth.contains(where: { field == "redis_" + $0 || field == "redis." + $0 })
         }
     }
 

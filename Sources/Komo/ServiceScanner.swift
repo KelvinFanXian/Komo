@@ -128,7 +128,7 @@ enum ServiceScanner {
         }
 
         for process in listeners {
-            guard let worktree = gitWorktree(for: process.pid),
+            guard let worktree = gitWorktree(for: process.pid, java: javaIdentities[process.pid]),
                   ServiceScope.includes(worktree: worktree, selectedRoot: filter, home: home),
                   let branch = CommandOutput.read("/usr/bin/git", ["-C", worktree, "branch", "--show-current"])?
                     .trimmingCharacters(in: .whitespacesAndNewlines) else { continue }
@@ -144,7 +144,7 @@ enum ServiceScanner {
             ))
         }
         for (pid, identity) in javaIdentities where !listeningIDs.contains(pid) {
-            guard let worktree = gitWorktree(for: pid),
+            guard let worktree = gitWorktree(for: pid, java: identity),
                   ServiceScope.includes(worktree: worktree, selectedRoot: filter, home: home),
                   let branch = CommandOutput.read("/usr/bin/git", ["-C", worktree, "branch", "--show-current"])?
                     .trimmingCharacters(in: .whitespacesAndNewlines) else { continue }
@@ -165,12 +165,26 @@ enum ServiceScanner {
         }
     }
 
-    private static func gitWorktree(for pid: Int32) -> String? {
+    private static func gitWorktree(for pid: Int32, java: JavaProcessIdentity?) -> String? {
         guard let output = CommandOutput.read("/usr/sbin/lsof", ["-nP", "-a", "-p", String(pid), "-d", "cwd", "-Fpn"]),
-              let cwd = output.split(separator: "\n").first(where: { $0.first == "n" }).map({ String($0.dropFirst()) }),
-              let root = CommandOutput.read("/usr/bin/git", ["-C", cwd, "rev-parse", "--show-toplevel"])?
+              let cwd = output.split(separator: "\n").first(where: { $0.first == "n" }).map({ String($0.dropFirst()) })
+        else { return nil }
+        return worktree(cwd: cwd, jarPath: java?.jarPath) { directory in
+            guard let root = CommandOutput.read("/usr/bin/git", ["-C", directory, "rev-parse", "--show-toplevel"])?
                 .trimmingCharacters(in: .whitespacesAndNewlines), !root.isEmpty else { return nil }
-        return URL(fileURLWithPath: root).resolvingSymlinksInPath().path
+            return URL(fileURLWithPath: root).resolvingSymlinksInPath().path
+        }
+    }
+
+    // A launcher can run from the common parent of several independent worktrees.
+    static func worktree(cwd: String, jarPath: String?, gitRoot: (String) -> String?) -> String? {
+        if let root = gitRoot(cwd) { return root }
+        guard let jarPath, !jarPath.isEmpty else { return nil }
+        let base = URL(fileURLWithPath: cwd, isDirectory: true)
+        let jar = URL(fileURLWithPath: jarPath, relativeTo: base).absoluteURL.resolvingSymlinksInPath()
+        guard (try? jar.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return nil }
+        let directory = jar.deletingLastPathComponent().path
+        return directory == cwd ? nil : gitRoot(directory)
     }
 }
 

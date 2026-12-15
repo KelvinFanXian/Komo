@@ -2,6 +2,8 @@
 
 这份指南以 Codex 为例。Komo 区分两种访问方式。Agent 直接访问时，Komo 核验操作并执行支持的查询或试连。Agent 通过程序访问时，Komo 逐次确认启动，程序使用数据库账号的实际权限。支持本机 STDIO MCP 的其他客户端可以使用同一启动命令。
 
+**本机免密 Redis 可直接使用。** 详见[免密例外](#本机免密-redis)。其他数据库使用以下许可流程。
+
 **许可服务随 Komo 桌面应用启动。** 用完主窗口可以关闭它，让 Komo 留在菜单栏。按 ⌘Q 退出后，即使 Agent 仍能列出 MCP 工具，也无法获得许可或执行查询。命令行和 MCP 都不会自动启动 Komo。
 
 从 0.2.2 或更早版本首次升级时，打开新版 Komo，再重新加载一次已有会话的 Komo MCP。此后在同一路径升级，桌面服务就绪后，MCP 会在下一条消息到达时自动切换，无需重启 ChatGPT。升级中断的请求不会自动重放。保留本机钥匙串中的登记密钥，旧版程序无法读取新格式。
@@ -29,7 +31,21 @@ Agent 可以先检查是否已注册 `komo`，接着按客户端的配置方式�
 
 「口令」是 Komo 用来匹配授权的值，对应请求字段 `purpose`。数据库密码只在「本机钥匙串」处输入。连接地址、账号和凭据留在本机。
 
-### MySQL 和 Redis
+### 本机免密 Redis
+
+确认 Redis 在本机运行、使用默认用户且无须认证时，Agent 可直接访问。程序只使用这类 Redis 时，按项目原启动方式运行，无需打开 Komo 或确认启动。仅适用于 localhost、127.0.0.1 和 ::1。代理、隧道、端口转发、远端集群和需要密码的 Redis 不适用。Komo 不会通过探测推断服务是否免密或是否存在转发。
+
+若需 Komo 判断项目配置，向 `program_check` 声明本机免密源。例如下面的 `sources` 项只包含字段名。
+
+```json
+{"kind":"redis","config":"app.properties","hostKey":"cache.host","portKey":"cache.port","resourceKey":"cache.database"}
+```
+
+- 免密源省略 `passwordEnv`、`connection` 和该源的 `purpose`。无显式账号、端口、库编号时分别使用默认用户、6379、0。也可用 `urlKey` 指向不带认证和查询参数的本机 Redis URL。请声明所有实际配置的目标字段。
+- 全部数据源都满足例外时，`program_check` 和 `program_run` 返回 `launchLocally: true`。Komo 不代为创建进程。用户要求启动时，Agent 在自己的执行环境按原命令启动一次。只要求检查时不启动。
+- 混合项目在 `program_run` 中同时声明免密源和其他源。Komo 逐一核验受管源，每次由用户确认，免密源不注入密码。传入密码变量的 Redis 始终走受管流程，拒绝后禁止改为免密。
+
+### MySQL 和受管 Redis
 
 在「新增连接」中选择类型。MySQL 填数据库名和账号，默认端口 `3306`。Redis 填非负整数库编号和 ACL 用户，默认端口 `6379`、库编号 `0`、用户 `default`。Redis 直接访问只有读和写，不提供 DDL。程序运行需单独授权。
 
@@ -45,7 +61,7 @@ Agent 可以先检查是否已注册 `komo`，接着按客户端的配置方式�
 
 ### 启动项目程序
 
-仅在用户要求运行需要数据库的本机项目时使用。无需数据库的构建、前端和脚本按原方式运行。不会限制编程语言，程序需能从指定的环境变量读取密码。在对应连接上点矩形播放图标「授权 Agent 通过程序访问」，核对数据库和账号，设置有效期并点「保存运行许可」。默认口令为 `program`。原有读、写和 DDL 许可不会自动获得这项能力。点卡片上的「程序」可以单独暂停、恢复、调整或收回程序许可。
+仅在用户要求运行需要受管数据库的本机项目时使用。无需数据库的构建、前端和脚本按原方式运行。不会限制编程语言，程序需能从指定的环境变量读取密码。在对应连接上点矩形播放图标「授权 Agent 通过程序访问」，核对数据库和账号，设置有效期并点「保存运行许可」。默认口令为 `program`。原有读、写和 DDL 许可不会自动获得这项能力。点卡片上的「程序」可以单独暂停、恢复、调整或收回程序许可。
 
 1. 确认要运行的项目、工作目录、实际生效的配置、全部数据源及程序接受密码的变量名。不要读取、输出或复制密码。若程序会忽略注入的密码、使用其他目标或凭据，先停止并说明差异。
 2. 启动时直接调用 `program_run`。只想验证匹配时，去掉 `command` 后调用 `program_check`。预检只核对目标、许可和凭据是否已登记，不试连、不启动、不返回连接资料，也不能替代启动核验。
@@ -69,7 +85,7 @@ Agent 可以先检查是否已注册 `komo`，接着按客户端的配置方式�
 ```
 
 - `command` 第一项为可执行文件绝对路径，其余参数逐项传入。Python、Node、编译后的程序等使用同一接口。工作目录应与正常启动时一致。不可传密码、连接串、内联代码或 shell 命令。
-- `sources` 含 1 至 16 个数据源。每项的 `kind` 为 `postgresql`、`sqlServer`、`mysql` 或 `redis`。账号使用 `accountKey`。目标可用不含凭据的 `urlKey`（包括常见 JDBC URL），或分别指定 `hostKey`、`portKey`、`resourceKey`。没有端口字段时使用该类型的默认端口。Redis 也需明确账号和库编号。匹配多条时可用 `connection` 指定代号，仍须匹配完整目标。
+- `sources` 含 1 至 16 个数据源。每项的 `kind` 为 `postgresql`、`sqlServer`、`mysql` 或 `redis`。账号使用 `accountKey`。目标可用不含凭据的 `urlKey`（包括常见 JDBC URL），或分别指定 `hostKey`、`portKey`、`resourceKey`。没有端口字段时使用该类型的默认端口。受管 Redis 也需明确账号和库编号。匹配多条时可用 `connection` 指定代号，仍须匹配完整目标。
 - `config` 是工作目录内不超过 1 MiB 的静态 JSON、简单缩进式 YAML、等号分隔的 properties 或 .env 文件。嵌套字段用点分隔。只支持可明确读取的静态值，不合并配置层、不执行表达式或变量替换。遇到配置覆盖、动态路由或不支持的格式时，先确认可核验的实际配置，禁止猜测或复制目标另造配置。
 - 每个 `passwordEnv` 要与程序实际读取的变量名一致且互不重复，以 PASSWORD、PASS、PWD 或 SECRET 结尾。确认程序会使用该变量，不回退到文件内的密码。口令 `purpose` 可在请求顶层指定，也可由单项覆盖。未提供时使用 `program`，拒绝后不得换口令重试。
 - 仅当旧会话尚未加载新增工具时，可将相同 JSON 通过标准输入交给 `Komo program check` 或 `Komo program run`。使用已安装的同一应用可执行文件。命令行也需要运行中的桌面端和相同确认。已被拒绝或请求结果不明时不得换入口重试。
@@ -113,13 +129,15 @@ codex mcp get komo
 ```markdown
 ## 数据库访问
 
+- 本机免密 Redis 是以下许可规则的例外。只限确定在本机运行、仅用默认用户且不需要认证的 Redis（localhost、127.0.0.1、::1），不含代理、端口转发、隧道和远端集群。Agent 可按用户要求直接访问，无需 Komo 登记、口令、试连许可或启动确认。直连时使用明确的回环地址，不携带或继承认证信息（包括 REDISCLI_AUTH），不跟随重定向。要求认证、目标不明或发生重定向时停止。禁止从项目配置或历史清单提取连接信息用于直连。
+- 程序仅使用上述免密 Redis 时，按普通本机程序启动，无需 Komo 确认，不读取或注入密码。需要由 Komo 核对项目配置时，使用 program_check。免密源声明 kind=redis、config 和目标字段名，省略 passwordEnv、connection 和该源的 purpose。返回 launchLocally=true 表示 Komo 未启动程序，仅在用户要求启动时按原方式启动一次。混合项目仍须声明全部数据源并走 program_run，其他数据源逐一核验、逐次确认，仅为受管数据源注入密码。禁止在拒绝后改报免密。
 - Komo 只管理数据库。Git、GitHub、依赖下载、普通 API 等操作不查 Komo，不索要许可或口令。
-- 数据库访问只向运行中的 Komo 请求许可。遇到 service_unavailable 时停止并请用户打开 Komo。不要自行启动应用、直接读取登记文件或钥匙串、沿用旧结果或另写脚本直连。
+- 受管数据库访问只向运行中的 Komo 请求许可。遇到 service_unavailable 时停止并请用户打开 Komo。不要自行启动应用、直接读取登记文件或钥匙串、沿用旧结果或另写脚本直连。
 - PostgreSQL 只读查询使用本机 Komo MCP 的 database_read，传入连接代号 connection、口令 purpose 和一条只读 SELECT sql。
 - 用户给出口令时原样传入。直接数据库操作默认 check，启动项目程序默认 program。拒绝或不可用时停止，不换口令重试。
-- 启动需要数据库的本机项目程序使用 program_run（仅预检用 program_check）。传工作目录、非敏感启动参数、全部数据源配置路径和字段名、密码变量名。仅由 Komo 在本机匹配目标。每次都由用户在 Komo 确认，密码仅注入子进程。禁止代点确认、借启动直接查库、读取或记录密码。收到 PID 后另行核对就绪状态。
-- 仅在用户要求测试 MySQL 或 Redis 连接时调用 database_probe，传 connection 和 purpose，需要读许可。
-- Agent 直接访问时，关系型数据库读、写和 DDL 分别授权，Redis 只分读、写。其他直接操作每次执行前都调用 `/Applications/Komo.app/Contents/MacOS/Komo permit check`，从标准输入传入包含 connection、operation、purpose 的 JSON。退出码为 0 且 allowed 为 true 仅表示许可通过。没有 Komo 执行工具时停止。
+- 启动需要受管数据库的本机项目程序使用 program_run（仅预检用 program_check）。传工作目录、非敏感启动参数、全部数据源配置路径和字段名、密码变量名。仅由 Komo 在本机匹配目标。每次都由用户在 Komo 确认，密码仅注入子进程。禁止代点确认、借启动直接查库、读取或记录密码。收到 PID 后另行核对就绪状态。
+- 仅在用户要求测试 MySQL 或受管 Redis 连接时调用 database_probe，传 connection 和 purpose，需要读许可。
+- Agent 直接访问时，关系型数据库读、写和 DDL 分别授权，受管 Redis 只分读、写。其他受管数据库直接操作每次执行前都调用 `/Applications/Komo.app/Contents/MacOS/Komo permit check`，从标准输入传入包含 connection、operation、purpose 的 JSON。退出码为 0 且 allowed 为 true 仅表示许可通过。没有 Komo 执行工具时停止。
 - Komo 桌面应用负责读取登记、取得凭据并执行查询。连接地址、账号和凭据仅供本机执行，禁止写入聊天、项目指令、仓库或日志。
 ```
 
@@ -157,7 +175,7 @@ codex mcp get komo
 | `postgres_driver_unavailable` | 安装 Homebrew 的 `libpq`，再重试。 |
 | `mysql_driver_unavailable`、`redis_driver_unavailable` | 安装对应的本机驱动并重启 Komo。 |
 | `connection_failed` | 核对网络、端口、数据库名或库编号、账号及凭据。 |
-| 要读取 MySQL、Redis、SQL Server 业务数据，或写库、执行 DDL | 可用下节的命令检查相应许可。尚无执行工具，停止操作。 |
+| 要读取 MySQL、受管 Redis、SQL Server 业务数据，或写库、执行 DDL | 可用下节的命令检查相应许可。尚无执行工具，停止操作。 |
 
 ## 终端只检查数据库许可
 
