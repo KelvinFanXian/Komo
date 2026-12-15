@@ -7,7 +7,7 @@ enum KomoMCP {
     private static var schema: [String: Any] {
         [
             "name": tool,
-            "description": "在本机 Komo 核验许可后执行一条 PostgreSQL 只读 SELECT。purpose 填授权口令。用户未提供口令时用 check 核验一次。结果最多 100 行。",
+            "description": "由运行中的 Komo 核验许可后执行一条 PostgreSQL 只读 SELECT。purpose 填授权口令。用户未提供口令时用 check 核验一次。结果最多 100 行。",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -27,13 +27,9 @@ enum KomoMCP {
             FileHandle.standardError.write(Data("用法：Komo mcp stdio\n".utf8))
             return 64
         }
-        // Connection routing and authentication must come only from Komo's local registration.
-        for name in ProcessInfo.processInfo.environment.keys where name.hasPrefix("PG") {
-            unsetenv(name)
-        }
-        let database = DatabaseRead()
+        let client = PermitServiceClient()
         while let line = readLine() {
-            if let response = respond(Data(line.utf8), database: database),
+            if let response = respond(Data(line.utf8), runQuery: client.databaseRead),
                var json = try? JSONSerialization.data(withJSONObject: response) {
                 json.append(10)
                 FileHandle.standardOutput.write(json)
@@ -42,7 +38,7 @@ enum KomoMCP {
         return 0
     }
 
-    static func respond(_ data: Data, database: DatabaseRead) -> [String: Any]? {
+    static func respond(_ data: Data, runQuery: (String, String, String) throws -> [String: Any]) -> [String: Any]? {
         guard data.count <= 131_072, let decoded = try? JSONSerialization.jsonObject(with: data) else {
             return failure(id: NSNull(), code: -32700, message: "Parse error")
         }
@@ -64,9 +60,10 @@ enum KomoMCP {
                 "protocolVersion": version, "capabilities": ["tools": [:]],
                 "serverInfo": ["name": "Komo", "version": "1.0.0"],
                 "instructions": """
-                    数据库访问先由本机 Komo 核验许可。PostgreSQL 只读使用 database_read。
+                    数据库访问先由运行中的本机 Komo 核验许可。PostgreSQL 只读使用 database_read。
                     用户提供的口令原样传入 purpose，未提供时用 check 核验一次。许可被拒绝或工具不可用时停止并说明原因。
-                    其他数据库操作每次执行前调用 Komo permit check，按连接代号、操作和口令检查有效授权。
+                    收到 service_unavailable 时停止并请用户打开 Komo。禁止直接读取登记文件、钥匙串或自行连接数据库。
+                    其他数据库操作只可通过 Komo permit check 核对许可，未提供执行工具时停止。
                     数据库连接资料和凭据在本机使用，禁止在对话、项目文件或日志中披露。SQL 限于任务所需的业务字段。
                     """
             ]
@@ -82,7 +79,7 @@ enum KomoMCP {
                 return failure(id: id, code: -32602, message: "Invalid tool or arguments")
             }
             do {
-                result = toolResult(try database.run(connection: alias, purpose: purpose, sql: sql), isError: false)
+                result = toolResult(try runQuery(alias, purpose, sql), isError: false)
             } catch let error as DatabaseReadError {
                 result = toolResult(["decision": error.code], isError: true)
             } catch {

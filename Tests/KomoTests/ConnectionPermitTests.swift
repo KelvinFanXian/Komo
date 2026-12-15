@@ -74,7 +74,7 @@ final class ConnectionPermitTests: XCTestCase {
         XCTAssertEqual(registry.decision(for: database, at: now) { _ in true }, .wrongOperation)
     }
 
-    func testCommandReloadsPrivateStateAndFailsClosed() throws {
+    func testServiceReloadsPrivateStateAndFailsClosed() throws {
         let temporary = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let file = PermitFile(directory: temporary.appending(path: "permits"))
         defer { try? FileManager.default.removeItem(at: temporary) }
@@ -85,10 +85,10 @@ final class ConnectionPermitTests: XCTestCase {
             """.utf8)
         let credentialExists: (UUID) -> Bool = { $0 == connection.credentialID }
 
-        XCTAssertEqual(PermitCommand.evaluate(request, file: file, now: now, credentialExists: credentialExists),
+        XCTAssertEqual(PermitService.evaluate(request, file: file, now: now, credentialExists: credentialExists),
                        .unknownConnection)
         registry = try file.save(registry)
-        XCTAssertEqual(PermitCommand.evaluate(request, file: file, now: now, credentialExists: credentialExists),
+        XCTAssertEqual(PermitService.evaluate(request, file: file, now: now, credentialExists: credentialExists),
                        .allowed)
         let staleRegistry = registry
         registry.grants[0].revokedAt = now
@@ -96,7 +96,7 @@ final class ConnectionPermitTests: XCTestCase {
         XCTAssertThrowsError(try file.save(staleRegistry)) { error in
             guard case PermitStorageError.staleEdit = error else { return XCTFail("Expected stale edit error") }
         }
-        XCTAssertEqual(PermitCommand.evaluate(request, file: file, now: now, credentialExists: credentialExists),
+        XCTAssertEqual(PermitService.evaluate(request, file: file, now: now, credentialExists: credentialExists),
                        .noGrant)
 
         let record = file.directory.appending(path: "registry.json")
@@ -105,11 +105,11 @@ final class ConnectionPermitTests: XCTestCase {
         let directoryModes = try FileManager.default.attributesOfItem(atPath: file.directory.path)
         XCTAssertEqual(directoryModes[.posixPermissions] as? Int, 0o700)
         try Data("invalid".utf8).write(to: record)
-        XCTAssertEqual(PermitCommand.evaluate(request, file: file, now: now, credentialExists: credentialExists),
+        XCTAssertEqual(PermitService.evaluate(request, file: file, now: now, credentialExists: credentialExists),
                        .localStateUnavailable)
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: record.path)
         XCTAssertThrowsError(try file.save(registry))
-        XCTAssertEqual(PermitCommand.evaluate(request, file: file, now: now, credentialExists: credentialExists),
+        XCTAssertEqual(PermitService.evaluate(request, file: file, now: now, credentialExists: credentialExists),
                        .localStateUnavailable)
     }
 
@@ -231,6 +231,7 @@ final class ConnectionPermitTests: XCTestCase {
                                          contents: try JSONSerialization.data(withJSONObject: versionOne),
                                          attributes: [.posixPermissions: 0o600]))
 
+        try file.prepare()
         var registry = try file.load()
         XCTAssertNil(registry.pauseScope(for: connection))
         registry.setAllPaused(true)

@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import Security
@@ -217,6 +218,7 @@ enum PermitDecision: String, Codable {
     case noGrant = "no_valid_grant"
     case disabledCapability = "capability_disabled"
     case missingCredential = "missing_credential"
+    case serviceUnavailable = "service_unavailable"
     case localStateUnavailable = "local_state_unavailable"
 }
 
@@ -356,53 +358,99 @@ enum PermitStorageError: LocalizedError {
 
 struct PermitFile {
     let directory: URL
+    let keys: RegistryKeyStore
+    private static let magic = Data("KomoVault1".utf8)
 
     static var local: Self {
         let support = URL.applicationSupportDirectory
         return Self(directory: support.appending(path: "Komo", directoryHint: .isDirectory)
-            .appending(path: "ConnectionPermits", directoryHint: .isDirectory))
+            .appending(path: "ConnectionPermits", directoryHint: .isDirectory), keys: .local)
     }
 
     private var file: URL { directory.appending(path: "registry.json", directoryHint: .notDirectory) }
 
-    func load() throws -> PermitRegistry {
-        guard try validate(directory, type: S_IFDIR, mode: 0o700) else { return PermitRegistry() }
-        guard try validate(file, type: S_IFREG, mode: 0o600) else { return PermitRegistry() }
-        let registry = try JSONDecoder().decode(PermitRegistry.self, from: Data(contentsOf: file))
+    // Run before the service starts. Normal reads never decode an unsealed registry.
+    func prepare() throws {
+        guard try validate(directory, type: S_IFDIR, mode: 0o700) else { return }
+        try locked {
+            guard try validate(file, type: S_IFREG, mode: 0o600) else { return }
+            let data = try Data(contentsOf: file)
+            if data.starts(with: Self.magic) {
+                guard let material = try keys.read(), [32, 64].contains(material.count) else {
+                    throw PermitStorageError.invalidData
+                }
+                let key = Data(material.prefix(32))
+                _ = try decode(open(data, key: SymmetricKey(data: key)))
+                if material.count == 64 { try keys.finishMigration(key) }
+            } else {
+                _ = try decode(data)
+                let key = try keys.prepare(legacy: data)
+                try persist(data, key: SymmetricKey(data: key))
+                try keys.finishMigration(key)
+            }
+        }
+    }
+
+    private func decode(_ data: Data) throws -> PermitRegistry {
+        let registry = try JSONDecoder().decode(PermitRegistry.self, from: data)
         guard registry.isValid else { throw PermitStorageError.invalidData }
         return registry
     }
 
+    private func open(_ data: Data, key: SymmetricKey) throws -> Data {
+        guard data.starts(with: Self.magic) else { throw PermitStorageError.invalidData }
+        let box = try AES.GCM.SealedBox(combined: data.dropFirst(Self.magic.count))
+        return try AES.GCM.open(box, using: key, authenticating: Self.magic)
+    }
+
+    func load() throws -> PermitRegistry {
+        guard try validate(directory, type: S_IFDIR, mode: 0o700) else { return PermitRegistry() }
+        guard try validate(file, type: S_IFREG, mode: 0o600) else { return PermitRegistry() }
+        return try decode(open(Data(contentsOf: file), key: keys.key()))
+    }
+
     func save(_ registry: PermitRegistry) throws -> PermitRegistry {
         guard registry.isValid else { throw PermitStorageError.invalidData }
+        return try locked {
+            guard try load().revision == registry.revision else { throw PermitStorageError.staleEdit }
+            var saved = registry
+            saved.version = PermitRegistry.currentVersion
+            saved.revision = UUID()
+            let key = try keys.prepare(legacy: nil)
+            try persist(JSONEncoder().encode(saved), key: SymmetricKey(data: key))
+            return saved
+        }
+    }
+
+    private func locked<T>(_ body: () throws -> T) throws -> T {
         let manager = FileManager.default
         if try !validate(directory, type: S_IFDIR, mode: 0o700) {
             try manager.createDirectory(at: directory, withIntermediateDirectories: true,
                                         attributes: [.posixPermissions: 0o700])
         }
         guard try validate(directory, type: S_IFDIR, mode: 0o700) else { throw PermitStorageError.unsafePermissions }
-        let descriptor = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        let descriptor = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard descriptor >= 0 else { throw PermitStorageError.writeFailed }
         defer { close(descriptor) }
         guard flock(descriptor, LOCK_EX) == 0 else { throw PermitStorageError.writeFailed }
-        guard try load().revision == registry.revision else { throw PermitStorageError.staleEdit }
+        return try body()
+    }
 
+    private func persist(_ plaintext: Data, key: SymmetricKey) throws {
+        guard let sealed = try AES.GCM.seal(plaintext, using: key, authenticating: Self.magic).combined else {
+            throw PermitStorageError.writeFailed
+        }
+        let manager = FileManager.default
         var backupDirectory = directory
         var attributes = URLResourceValues()
         attributes.isExcludedFromBackup = true
         try backupDirectory.setResourceValues(attributes)
-        var saved = registry
-        saved.version = PermitRegistry.currentVersion
-        saved.revision = UUID()
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(saved)
         let temporary = directory.appending(path: UUID().uuidString)
         defer { try? manager.removeItem(at: temporary) }
-        guard manager.createFile(atPath: temporary.path, contents: data, attributes: [.posixPermissions: 0o600]),
+        guard manager.createFile(atPath: temporary.path, contents: Self.magic + sealed, attributes: [.posixPermissions: 0o600]),
               try validate(temporary, type: S_IFREG, mode: 0o600),
+              try open(Data(contentsOf: temporary), key: key) == plaintext,
               rename(temporary.path, file.path) == 0 else { throw PermitStorageError.writeFailed }
-        return saved
     }
 
     private func validate(_ url: URL, type: mode_t, mode: mode_t) throws -> Bool {
@@ -464,19 +512,12 @@ enum PermitKeychain {
 }
 
 enum PermitCommand {
-    static func evaluate(_ input: Data, file: PermitFile = .local, now: Date = Date(),
-                         credentialExists: (UUID) -> Bool = PermitKeychain.exists) -> PermitDecision {
-        guard let request = try? JSONDecoder().decode(PermitRequest.self, from: input) else { return .invalidRequest }
-        guard let registry = try? file.load() else { return .localStateUnavailable }
-        return registry.decision(for: request, at: now, credentialExists: credentialExists)
-    }
-
     static func run(arguments: ArraySlice<String>) -> Int32 {
         guard Array(arguments) == ["check"] else {
             FileHandle.standardError.write(Data("用法：Komo permit check < 请求.json\n".utf8))
             return 64
         }
-        let decision = evaluate(readRequest())
+        let decision = PermitServiceClient().check(readRequest())
         let allowed = decision == .allowed
         print("{\"allowed\":\(allowed),\"decision\":\"\(decision.rawValue)\"}")
         return allowed ? 0 : 1

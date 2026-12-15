@@ -52,7 +52,7 @@ final class KomoMCPTests: XCTestCase {
                 "arguments": ["connection": "fixture", "purpose": purpose, "sql": "SELECT 1"]
             ]
         ])
-        let response = try XCTUnwrap(KomoMCP.respond(request, database: database))
+        let response = try XCTUnwrap(KomoMCP.respond(request, runQuery: database.run))
         let result = try XCTUnwrap(response["result"] as? [String: Any])
         XCTAssertEqual(result["isError"] as? Bool, true)
         return (result["structuredContent"] as? [String: Any])?["decision"] as? String

@@ -36,6 +36,10 @@ enum KomoEntry {
         if arguments.first == "mcp" {
             exit(KomoMCP.run(arguments: arguments.dropFirst()))
         }
+        // Only the desktop service loads libpq. Ignore inherited connection overrides.
+        for name in ProcessInfo.processInfo.environment.keys where name.hasPrefix("PG") {
+            unsetenv(name)
+        }
         KomoApp.main()
     }
 }
@@ -58,7 +62,29 @@ enum MonitorModule: Hashable {
     }
 }
 
+@MainActor
+private final class KomoDelegate: NSObject, NSApplicationDelegate {
+    private var service: PermitService?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        do {
+            try PermitFile.local.prepare()
+            service = try PermitService()
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "连接许可服务未启动"
+            alert.informativeText = "请检查本机钥匙串、许可登记和其他运行中的 Komo 实例，然后重新打开。服务不可用时，Agent 无法通过许可检查。"
+            alert.runModal()
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        service = nil
+    }
+}
+
 struct KomoApp: App {
+    @NSApplicationDelegateAdaptor(KomoDelegate.self) private var delegate
     @StateObject private var store = MonitorStore()
     @State private var module: MonitorModule = .services
 

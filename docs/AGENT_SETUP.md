@@ -2,6 +2,10 @@
 
 这份指南以 Codex 为例。完成后，可以让 Agent 通过 Komo 查询已授权的 PostgreSQL。Komo 在本机核验许可、从钥匙串取凭据并执行只读查询。支持本机 STDIO MCP 的其他客户端可以使用同一启动命令。
 
+**许可服务随 Komo 桌面应用启动。** 用完主窗口可以关闭它，让 Komo 留在菜单栏。按 ⌘Q 退出后，即使 Agent 仍能列出 MCP 工具，也无法获得许可或执行查询。命令行和 MCP 都不会自动启动 Komo。
+
+从旧版升级时，先打开新版 Komo，让它在本机加密原有登记，再重新加载 Agent 的 MCP 或重启客户端。保留本机钥匙串中的登记密钥，旧版程序无法读取新格式。
+
 ## 让 Agent 帮你接入
 
 Komo 安装到「应用程序」后，可以把这句话交给要接入的本机 Agent。
@@ -55,10 +59,11 @@ codex mcp get komo
 ```markdown
 ## 数据库访问
 
+- 只向运行中的 Komo 请求许可。遇到 service_unavailable 时停止并请用户打开 Komo。不要自行启动应用、直接读取登记文件或钥匙串、沿用旧结果或另写脚本直连。
 - PostgreSQL 只读查询使用本机 Komo MCP 的 database_read，传入连接代号 connection、口令 purpose 和一条只读 SELECT sql。
 - 用户给出口令时原样传入。未提供口令时先用 check 向 Komo 核验一次。拒绝或不可用时停止并说明原因。
-- 数据库读、写和 DDL 分别授权。其他数据库操作每次执行前都调用 `/Applications/Komo.app/Contents/MacOS/Komo permit check`，从标准输入传入包含 connection、operation、purpose 的 JSON。仅在退出码为 0 且 allowed 为 true 时继续。
-- 连接资料从 Komo 的本机登记取得，凭据按登记从本机钥匙串读取。连接地址、账号和凭据仅供本机执行，禁止写入聊天、项目指令、仓库或日志。
+- 数据库读、写和 DDL 分别授权。其他数据库操作每次执行前都调用 `/Applications/Komo.app/Contents/MacOS/Komo permit check`，从标准输入传入包含 connection、operation、purpose 的 JSON。退出码为 0 且 allowed 为 true 仅表示许可通过。没有 Komo 执行工具时停止。
+- Komo 桌面应用负责读取登记、取得凭据并执行查询。连接地址、账号和凭据仅供本机执行，禁止写入聊天、项目指令、仓库或日志。
 ```
 
 ## 4. 进行第一次查询
@@ -81,16 +86,18 @@ codex mcp get komo
 | --- | --- |
 | `/mcp` 里没有 Komo | 检查 Agent 是否在本机运行、应用路径与两个启动参数是否正确，保存配置后重启客户端。 |
 | 找不到 `database_read` | 确认 Agent 加载的是支持 MCP 的 Komo 版本，检查启动命令是否为 `Komo mcp stdio`。 |
+| `service_unavailable` | 打开 Komo，确认应用正在运行且服务启动成功。若已运行，检查 MCP 和命令行指向同一份应用。 |
+| `local_state_unavailable` | 检查本机钥匙串和许可登记是否可用。升级后仍在运行的旧 MCP 进程需重新加载。不要删除密钥或手工改登记文件。 |
 | `unknown_connection` | 用卡片上的连接代号，核对是否与登记一致。 |
 | `no_valid_grant` | 核对口令、操作和有效期。在 Komo 中选择相应授权，按登记值重试。 |
 | `paused`、`capability_disabled` | 在 Komo 中查看连接、分组和全局的暂停状态，或查看相应能力是否被停用。 |
-| `missing_credential`、`credential_unavailable` | 确认连接已登记凭据，并确认运行 Agent 的本机用户可以访问对应的钥匙串。 |
+| `missing_credential`、`credential_unavailable` | 确认连接已登记凭据，并确认 Komo 可以访问对应的本机钥匙串。 |
 | `postgres_driver_unavailable` | 安装 Homebrew 的 `libpq`，再重试。 |
 | 要查询 SQL Server、写库、执行 DDL 或调用 API | 执行工具目前支持 PostgreSQL 只读。SQL Server、写入和 DDL 可用下节的终端命令核验许可。Komo 的 API 抽象授权用于登记读写能力。 |
 
 ## 终端只检查数据库许可
 
-`permit check` 只判断许可。可以在数据库授权详情点「复制许可请求」，把复制得到的 JSON 交给下面的命令。三种数据库操作的 `operation` 分别是 `read`、`write`、`ddl`，各自匹配对应的有效授权。
+`permit check` 向运行中的 Komo 请求判断，只返回许可结果，不返回连接资料。可以在数据库授权详情点「复制许可请求」，把复制得到的 JSON 交给下面的命令。三种数据库操作的 `operation` 分别是 `read`、`write`、`ddl`，各自匹配对应的有效授权。
 
 ```sh
 printf '%s\n' '{"connection":"demo-pg","operation":"read","purpose":"check"}' \
