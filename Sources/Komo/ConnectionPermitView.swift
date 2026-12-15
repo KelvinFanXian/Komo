@@ -180,6 +180,7 @@ struct ConnectionPermitView: View {
     private struct GrantEdit {
         let connection: PermitConnection
         var original: PermitGrant?
+        var initialOperation: PermitOperation = .read
     }
 
     private enum Editor: Identifiable {
@@ -189,7 +190,7 @@ struct ConnectionPermitView: View {
         var id: String {
             switch self {
             case .connection(let connection): "connection-\(connection.id)"
-            case .grant(let edit): "grant-\(edit.original?.id ?? edit.connection.id)"
+            case .grant(let edit): "grant-\(edit.original?.id ?? edit.connection.id)-\(edit.initialOperation.rawValue)"
             }
         }
     }
@@ -213,6 +214,7 @@ struct ConnectionPermitView: View {
                 ConnectionPermitEditor(connection: connection, errorMessage: $errorMessage, onSave: saveConnection)
             case .grant(let edit):
                 ConnectionGrantEditor(connection: edit.connection, original: edit.original,
+                                      initialOperation: edit.initialOperation,
                                       errorMessage: $errorMessage) { grant in
                     saveGrant(grant, edit: edit)
                 }
@@ -556,9 +558,14 @@ struct ConnectionPermitView: View {
                              tint: needsCredential ? Palette.amber : Palette.indigo) {
                 editor = .connection(connection)
             }
-            ActionIconButton(title: "授权", symbol: "checkmark.shield",
+            ActionIconButton(title: "授权 Agent 直接访问", symbol: "checkmark.shield",
                              tip: connection.canAuthorize ? nil : "补全连接资料后可授权") {
                 editor = .grant(GrantEdit(connection: connection))
+            }
+            .disabled(!connection.canAuthorize)
+            ActionIconButton(title: "授权 Agent 通过程序访问", symbol: "play.rectangle",
+                             tip: connection.canAuthorize ? "授权 Agent 通过程序访问 · 每次启动需确认" : "补全连接资料后可授权") {
+                editor = .grant(GrantEdit(connection: connection, initialOperation: .program))
             }
             .disabled(!connection.canAuthorize)
             ActionIconButton(title: connection.paused ? "取消连接暂停" : "暂停连接",
@@ -581,21 +588,16 @@ struct ConnectionPermitView: View {
 
     private func capabilityList(_ capabilities: [PermitCapability], connection: PermitConnection,
                                 status: ConnectionVisualStatus, grants: [PermitCapability: [PermitGrant]]) -> some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 6) {
-                ForEach(capabilities) { capability in
-                    capabilityChip(capability, connection: connection,
-                                   status: status.capabilityBadge(for: grants[capability] ?? []))
-                }
+        let direct = capabilities.filter { $0.operation != .program }
+        let program = PermitCapability(operation: .program)
+        return HStack(spacing: 6) {
+            ForEach(direct) { capability in
+                capabilityChip(capability, connection: connection,
+                               status: status.capabilityBadge(for: grants[capability] ?? []))
             }
-            .fixedSize(horizontal: true, vertical: false)
-
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: 6, alignment: .leading)],
-                      alignment: .leading, spacing: 6) {
-                ForEach(capabilities) { capability in
-                    capabilityChip(capability, connection: connection,
-                                   status: status.capabilityBadge(for: grants[capability] ?? []))
-                }
+            if let entries = grants[program] {
+                if !direct.isEmpty { Divider().frame(height: 17).padding(.horizontal, 3) }
+                capabilityChip(program, connection: connection, status: status.capabilityBadge(for: entries))
             }
         }
     }
@@ -609,6 +611,9 @@ struct ConnectionPermitView: View {
             HStack(spacing: 6) {
                 Image(systemName: operationSymbol(capability.operation))
                     .font(.system(size: 13, weight: .medium))
+                if capability.operation == .program {
+                    Text("程序").font(.caption.weight(.medium))
+                }
             }
             .padding(.horizontal, 9)
             .frame(minWidth: 35, minHeight: 25)
@@ -638,6 +643,7 @@ struct ConnectionPermitView: View {
         case .read: "eye"
         case .write: "pencil"
         case .ddl: "tablecells"
+        case .program: "play.rectangle"
         }
     }
 
@@ -645,13 +651,22 @@ struct ConnectionPermitView: View {
                                    grants: [PermitGrant]) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
-                Text(capability.label).fontWeight(.medium).foregroundStyle(Palette.ink)
+                if capability.operation == .program {
+                    Text("Agent 通过程序访问").fontWeight(.medium).foregroundStyle(Palette.ink)
+                    Label("每次启动确认", systemImage: "hand.raised").foregroundStyle(.secondary)
+                } else {
+                    Text(capability.label).fontWeight(.medium).foregroundStyle(Palette.ink)
+                }
                 Spacer()
                 if grants.count > 1 {
                     Button("收回该能力的全部授权", role: .destructive) {
                         pendingRevoke = RevokeRequest(connection: connection, grants: grants)
                     }
                 }
+            }
+            if capability.operation == .program {
+                Text("程序使用数据库账号的实际权限。暂停或收回只影响后续启动。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             ForEach(grants) { grant in
                 HStack(spacing: 8) {
@@ -676,8 +691,10 @@ struct ConnectionPermitView: View {
                         .disabled(grant.isPaused || testingGrant != nil || registry.pauseScope(for: connection) != nil
                                   || connection.credentialID == nil)
                     }
-                    ActionIconButton(title: "复制许可请求", symbol: "doc.on.doc") {
-                        copyRequest(grant, for: connection)
+                    if capability.operation != .program {
+                        ActionIconButton(title: "复制许可请求", symbol: "doc.on.doc") {
+                            copyRequest(grant, for: connection)
+                        }
                     }
                     ActionIconButton(title: grant.isPaused ? "恢复此条授权" : "暂停此条授权",
                                      symbol: grant.isPaused ? "play.fill" : "pause.fill",
@@ -1026,15 +1043,16 @@ private struct ConnectionGrantEditor: View {
     @State private var draftID = UUID()
     @State private var expiresAt: Date
 
-    init(connection: PermitConnection, original: PermitGrant?,
+    init(connection: PermitConnection, original: PermitGrant?, initialOperation: PermitOperation,
          errorMessage: Binding<String?>, onSave: @escaping (PermitGrant) -> Void) {
         self.connection = connection
         isEditing = original != nil
         capability = original?.capability
         _errorMessage = errorMessage
         self.onSave = onSave
-        _operation = State(initialValue: original?.operation ?? .read)
-        _purpose = State(initialValue: original?.purpose ?? "")
+        let selected = original?.operation ?? initialOperation
+        _operation = State(initialValue: selected)
+        _purpose = State(initialValue: original?.purpose ?? selected.defaultPurpose)
         _expiresAt = State(initialValue: original?.expiresAt ?? Date.now.addingTimeInterval(3600))
     }
 
@@ -1046,16 +1064,33 @@ private struct ConnectionGrantEditor: View {
 
     var body: some View {
         Form {
-            Section(isEditing ? "调整 \(connection.alias) 的授权" : "授权给 \(connection.alias)") {
-                if let capability {
-                    LabeledContent("能力", value: capability.label)
-                } else {
-                    Picker("能力", selection: $operation) {
-                        ForEach(connection.target.kind.operations) {
-                            Text($0.label).tag($0)
-                        }
+            if operation == .program {
+                Section {
+                    LabeledContent(connection.target.resourceLabel, value: connection.target.resource)
+                    LabeledContent("数据库账号", value: connection.target.account)
+                } header: {
+                    Label("Agent 通过程序访问 · \(connection.alias)", systemImage: "play.rectangle")
+                } footer: {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Label("每次启动都要在 Komo 确认，确认后才向程序注入密码。", systemImage: "hand.raised")
+                        Label("程序使用账号的实际权限。直接访问的开关对程序无效。只允许读取时，请使用只读账号。", systemImage: "key")
                     }
-                    .pickerStyle(.segmented)
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Section(operation == .program ? "程序运行许可" : "Agent 直接访问 · \(connection.alias)") {
+                if operation != .program {
+                    if let capability {
+                        LabeledContent("能力", value: capability.label)
+                    } else {
+                        Picker("能力", selection: $operation) {
+                            ForEach(connection.target.kind.directOperations) {
+                                Text($0.label).tag($0)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    }
                 }
                 TextField("口令", text: $purpose)
                 DatePicker("有效至", selection: $expiresAt)
@@ -1073,7 +1108,7 @@ private struct ConnectionGrantEditor: View {
                     errorMessage = nil
                     dismiss()
                 }
-                Button(isEditing ? "保存调整" : "保存授权") {
+                Button(isEditing ? "保存调整" : (operation == .program ? "保存运行许可" : "保存授权")) {
                     errorMessage = nil
                     let current = grant
                     if current.isValid { onSave(current) }
@@ -1083,6 +1118,6 @@ private struct ConnectionGrantEditor: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 500, height: 300)
+        .frame(width: 500, height: operation == .program ? 434 : 300)
     }
 }

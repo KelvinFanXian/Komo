@@ -8,9 +8,11 @@ enum ConnectionKind: String, CaseIterable, Codable, Identifiable {
 
     var id: Self { self }
 
-    var operations: [PermitOperation] {
+    var directOperations: [PermitOperation] {
         self == .redis ? [.read, .write] : [.read, .write, .ddl]
     }
+
+    var operations: [PermitOperation] { directOperations + [.program] }
 
     var defaultPort: Int {
         switch self {
@@ -62,7 +64,9 @@ private struct PermitPauseSettings: Codable {
 }
 
 enum PermitOperation: String, CaseIterable, Codable, Identifiable {
-    case read, write, ddl
+    case read, write, ddl, program
+
+    var defaultPurpose: String { self == .program ? "program" : "check" }
 
     var id: Self { self }
 
@@ -71,6 +75,7 @@ enum PermitOperation: String, CaseIterable, Codable, Identifiable {
         case .read: "数据库读"
         case .write: "数据库写"
         case .ddl: "DDL"
+        case .program: "程序运行"
         }
     }
 }
@@ -200,6 +205,25 @@ struct PermitRequest: Codable {
     var route: String?
     let purpose: String
     var batch: String?
+
+    init(connection: String, operation: PermitOperation, route: String? = nil, purpose: String,
+         batch: String? = nil) {
+        self.connection = connection
+        self.operation = operation
+        self.route = route
+        self.purpose = purpose
+        self.batch = batch
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let operation = try values.decode(PermitOperation.self, forKey: .operation)
+        self.init(connection: try values.decode(String.self, forKey: .connection), operation: operation,
+                  route: try values.decodeIfPresent(String.self, forKey: .route),
+                  purpose: try values.contains(.purpose) ? values.decode(String.self, forKey: .purpose)
+                      : operation.defaultPurpose,
+                  batch: try values.decodeIfPresent(String.self, forKey: .batch))
+    }
 
     var hasValidScope: Bool {
         (route ?? "").isEmpty && !purpose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -578,8 +602,7 @@ enum PermitCommand {
         return allowed ? 0 : 1
     }
 
-    private static func readRequest() -> Data {
-        let limit = 16_384
+    static func readRequest(limit: Int = 16_384) -> Data {
         var input = Data()
         do {
             while let chunk = try FileHandle.standardInput.read(upToCount: limit + 1 - input.count), !chunk.isEmpty {

@@ -50,7 +50,9 @@ def test_upgrade(root):
             # The first request after replacement and any pipelined requests must survive.
             replies = exchange(mcp, dict(id=2, method="tools/list"), dict(method="notifications/initialized"),
                                dict(id=3, method="ping"), hello)
-            assert len(replies[0]["tools"]) == 2 and replies[1] == {}
+            assert {item["name"] for item in replies[0]["tools"]} == {
+                "database_read", "database_probe", "program_check", "program_run"
+            } and replies[1] == {}
             assert replies[2]["serverInfo"]["version"] == version
             # No calls may be forwarded while a bundle is missing, invalid or misidentified.
             call = dict(id=4, method="tools/call", params=dict(name="database_read",

@@ -1,0 +1,302 @@
+import AppKit
+import Foundation
+import XCTest
+@testable import Komo
+
+final class ProgramLaunchTests: XCTestCase {
+    private let root = URL(fileURLWithPath: "/private/tmp/" + UUID().uuidString, isDirectory: true)
+    private var file: PermitFile!
+    private var registry = PermitRegistry()
+    private var request: ProgramRequest!
+    private var reads = 0
+    private var approvals = 0
+    private var runner: ProgramLaunch {
+        ProgramLaunch(database: DatabaseRead(file: file, credentialExists: { _ in true }, readCredential: { id in
+            self.reads += 1
+            return id.uuidString
+        }), confirm: { _ in self.approvals += 1; return true })
+    }
+
+    override func setUpWithError() throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        file = PermitFile(directory: root.appending(path: "vault"))
+        let db = PermitConnection(alias: "demo", target: ConnectionTarget(kind: .postgresql, address: "localhost:5432",
+            resource: "sample", account: "reader"), credentialID: UUID())
+        let cache = PermitConnection(alias: "cache", target: ConnectionTarget(kind: .redis, address: "localhost",
+            resource: "0", account: "default"), credentialID: UUID())
+        registry.connections = [db, cache]
+        for connection in registry.connections {
+            registry.grants.append(PermitGrant(connectionID: connection.id, targetRevision: connection.targetRevision,
+                operation: .program, purpose: "program", source: "fixture",
+                expiresAt: .now.addingTimeInterval(600), grantedAt: .now.addingTimeInterval(-1)))
+        }
+        registry = try file.save(registry)
+        try """
+        db:
+          url: jdbc:postgresql://LOCALHOST/sample?sslmode=require
+          user: reader
+        """.write(to: root.appending(path: "app.yml"), atomically: true, encoding: .utf8)
+        try #"{"cache":{"host":"localhost","port":6379,"index":0,"user":"default"}}"#
+            .write(to: root.appending(path: "config.json"), atomically: true, encoding: .utf8)
+        request = ProgramRequest(directory: root.path, sources: [
+            ProgramSource(kind: .postgresql, config: "app.yml", accountKey: "db.user", passwordEnv: "DB_PASSWORD",
+                          urlKey: "db.url"),
+            ProgramSource(kind: .redis, config: "config.json", accountKey: "cache.user", passwordEnv: "CACHE_PASSWORD",
+                          hostKey: "cache.host", portKey: "cache.port", resourceKey: "cache.index")
+        ], command: ["/usr/bin/true"])
+    }
+
+    override func tearDownWithError() throws { try FileManager.default.removeItem(at: root) }
+
+    private func denied(_ code: String, using launch: ProgramLaunch? = nil) {
+        XCTAssertThrowsError(try (launch ?? runner).perform(request) { _, _ in
+            XCTFail("Unexpected spawn"); return 1
+        }) { XCTAssertEqual(($0 as? DatabaseReadError)?.code, code) }
+    }
+
+    func testProgramHasSeparateControlsAndPauseState() {
+        for kind in ConnectionKind.allCases {
+            XCTAssertEqual(kind.directOperations, kind == .redis ? [.read, .write] : [.read, .write, .ddl])
+            XCTAssertEqual(kind.operations, kind.directOperations + [.program])
+        }
+        var direct = registry.grants[0]
+        direct.id = UUID()
+        direct.operation = .read
+        var program = registry.grants[0]
+        program.pausedAt = .now
+        let status = ConnectionVisualStatus.active
+        XCTAssertEqual(status.connectionBadge(for: [direct, program]), .active)
+        XCTAssertEqual(status.capabilityBadge(for: [program]), .grantsPaused)
+        XCTAssertEqual(status.capabilityBadge(for: [direct]), .active)
+        direct.pausedAt = .now
+        XCTAssertEqual(status.connectionBadge(for: [direct, program]), .grantsPaused)
+    }
+
+    func testProgramIsIndependentForAllKindsAndDefaultsDoNotCross() throws {
+        for kind in ConnectionKind.allCases { XCTAssertTrue(kind.operations.contains(.program)) }
+        for operation in PermitOperation.allCases {
+            let input = Data("{\"connection\":\"demo\",\"operation\":\"\(operation.rawValue)\"}".utf8)
+            let permit = try JSONDecoder().decode(PermitRequest.self, from: input)
+            XCTAssertEqual(permit.purpose, operation == .program ? "program" : "check")
+            XCTAssertEqual(registry.decision(for: permit, at: .now) { _ in true },
+                           operation == .program ? .allowed : .noGrant)
+            if operation == .program { continue }
+            registry.grants[0].operation = operation
+            registry = try file.save(registry)
+            denied("no_valid_grant")
+            registry.grants[0].operation = .program
+        }
+        XCTAssertEqual(reads + approvals, 0)
+    }
+
+    func testPreflightDoesNotPromptAndEachLaunchRequiresNewConfirmation() throws {
+        let command = request.command
+        request.command = nil
+        XCTAssertEqual(try runner.perform(request)["count"] as? Int, 2)
+        XCTAssertEqual(reads + approvals, 0)
+        request.command = command
+        denied("launch_not_confirmed", using: ProgramLaunch(database: runner.database, confirm: { _ in false }))
+        XCTAssertEqual(reads, 0)
+        for expected in 1...2 {
+            let result = try runner.perform(request) { review, env in
+                XCTAssertEqual(review.command, command)
+                XCTAssertEqual(review.mappings.count, 2)
+                XCTAssertEqual(env["DB_PASSWORD"], self.registry.connections[0].credentialID?.uuidString)
+                XCTAssertEqual(env["CACHE_PASSWORD"], self.registry.connections[1].credentialID?.uuidString)
+                return 42
+            }
+            XCTAssertEqual(self.approvals, expected)
+            XCTAssertEqual(Set(result.keys), ["decision", "pid"])
+        }
+    }
+
+    func testSecondSourceFailsClosedBeforeReadingAnyPassword() throws {
+        request.purpose = "check"
+        denied("no_valid_grant")
+        request.purpose = nil
+        registry.grants[1].pausedAt = .now
+        registry = try file.save(registry)
+        denied("paused")
+        registry.grants[1].pausedAt = nil
+        registry.grants[1].revokedAt = .now
+        registry = try file.save(registry)
+        denied("no_valid_grant")
+        registry.grants[1].revokedAt = nil
+        registry.grants[1].expiresAt = .now
+        registry = try file.save(registry)
+        denied("no_valid_grant")
+        XCTAssertEqual(reads + approvals, 0)
+    }
+
+    func testRechecksAfterPromptAndCredentialLookup() throws {
+        let paused = ProgramLaunch(database: runner.database, confirm: { _ in
+            self.registry.setAllPaused(true)
+            self.registry = try! self.file.save(self.registry)
+            return true
+        })
+        denied("paused", using: paused)
+        XCTAssertEqual(reads, 0)
+        registry.setAllPaused(false)
+        registry = try file.save(registry)
+        let changed = DatabaseRead(file: file, credentialExists: { _ in true }, readCredential: { id in
+            if id == self.registry.connections[1].credentialID {
+                self.registry.connections[0].credentialID = UUID()
+                self.registry = try self.file.save(self.registry)
+            }
+            return "fixture"
+        })
+        denied("target_changed", using: ProgramLaunch(database: changed, confirm: { _ in true }))
+    }
+
+    func testRejectsDifferentTargetsAndAmbiguousAliases() throws {
+        let path = root.appending(path: "app.yml")
+        for url in ["mysql://localhost/sample", "postgresql://name:info@localhost/sample",
+                    "postgresql://localhost/sample?password=invalid", "postgresql://localhost/\u{24}{DB}"] {
+            try "db:\n  url: \(url)\n  user: reader".write(to: path, atomically: true, encoding: .utf8)
+            denied("invalid_target_config")
+        }
+        for (host, db, user) in [("localhost:1234","sample","reader"),("other","sample","reader"),
+                                 ("localhost","other","reader"),("localhost","sample","other")] {
+            try "db:\n  url: postgresql://\(host)/\(db)\n  user: \(user)".write(to: path, atomically: true, encoding: .utf8)
+            denied("target_not_found")
+        }
+        try "db:\n  url: postgresql://localhost/sample\n  user: reader".write(to: path, atomically: true, encoding: .utf8)
+        var extra = registry.connections[0]
+        extra.id = UUID()
+        extra.alias = "another"
+        registry.connections.append(extra)
+        registry = try file.save(registry)
+        denied("ambiguous_target")
+        XCTAssertEqual(reads + approvals, 0)
+    }
+
+    func testMCPAndIPCExposeNoEnvironmentOrOutput() throws {
+        let client = PermitServiceClient(directory: root.appending(path: "sock").path)
+        let args = try JSONSerialization.jsonObject(with: JSONEncoder().encode(request!)) as! [String: Any]
+        func call(_ tool: String, _ args: [String: Any]) throws -> [String: Any] {
+            let data = try JSONSerialization.data(withJSONObject: ["jsonrpc":"2.0", "id":1,
+                "method":"tools/call", "params":["name":tool, "arguments":args]])
+            let reply = KomoMCP.respond(data, runQuery: client.databaseRead, probe: client.probe, program: client.program)
+            return try XCTUnwrap((reply?["result"] as? [String: Any])?["structuredContent"] as? [String: Any])
+        }
+        XCTAssertEqual(try call("program_run", args)["decision"] as? String, "service_unavailable")
+        let service = try PermitService(directory: client.directory, program: { request in
+            if request.command == nil { return ["decision":"allowed", "count":2] }
+            return ["decision":"allowed","pid":1234,"stdout":"hidden","env":["PASS":"hidden"]]
+        }, probe: { _, purpose in ["decision": "allowed", "connected": purpose == "check"] },
+            read: { _, purpose, _ in ["decision":purpose == "check" ? "allowed" : "no_valid_grant"] })
+        defer { withExtendedLifetime(service) {} }
+        XCTAssertEqual(Set(try call("program_run", args).keys), ["decision", "pid"])
+        XCTAssertEqual(try call("program_check", args)["decision"] as? String, "invalid_request")
+        var check = args
+        check["command"] = nil
+        XCTAssertEqual(try call("program_check", check)["count"] as? Int, 2)
+        check["password"] = "unaccepted"
+        XCTAssertEqual(try call("program_check", check)["decision"] as? String, "invalid_request")
+        XCTAssertEqual(try call("database_read", ["connection":"fixture","sql":"SELECT 1"])["decision"] as? String, "allowed")
+        XCTAssertEqual(try call("database_probe", ["connection":"fixture"])["connected"] as? Bool, true)
+    }
+
+    func testProgramRunsWithOnlyRequestedSyntheticSecrets() throws {
+        let script = root.appending(path: "check.sh")
+        try """
+        test -n "$DB_PASSWORD" && test -n "$CACHE_PASSWORD" && test "$CACHE_PASSWORD" != "$DB_PASSWORD" && touch ok
+        """.write(to: script, atomically: true, encoding: .utf8)
+        request.command = ["/bin/sh", script.path]
+        let result = try runner.perform(request)
+        XCTAssertNotNil(result["pid"])
+        let path = root.appending(path: "ok").path
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: path) { Thread.sleep(forTimeInterval: 0.01) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+    }
+
+    func testRejectsInvalidLaunchParametersAndConfigEscapes() throws {
+        let one = request.sources[0]
+        request = ProgramRequest(directory: root.path, sources: [one, one], command: ["/usr/bin/true"])
+        denied("invalid_request")
+        request = ProgramRequest(directory: root.path, sources: [one], command: ["relative"])
+        denied("invalid_request")
+        let outside = root.deletingLastPathComponent().appending(path: UUID().uuidString + ".env")
+        defer { try? FileManager.default.removeItem(at: outside) }
+        try "USER=reader\nURL=postgresql://localhost/sample".write(to: outside, atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(at: root.appending(path: ".env"), withDestinationURL: outside)
+        for env in ["PATH", "DYLD_TEST_PASSWORD", "DB_PASSWORD=other", "DB_PASSWORD"] {
+            let value = ProgramSource(kind: .postgresql, config: ".env", accountKey: "USER",
+                                      passwordEnv: env, urlKey: "URL")
+            request = ProgramRequest(directory: root.path, sources: [value], command: ["/usr/bin/true"])
+            denied(env == "DB_PASSWORD" ? "invalid_target_config" : "invalid_request")
+        }
+        XCTAssertEqual(reads + approvals, 0)
+    }
+
+    func testConfigChangeDuringConfirmationStopsBeforeReadingPassword() throws {
+        let launch = ProgramLaunch(database: runner.database, confirm: { _ in
+            try! "db:\n  user: reader\n  url: postgresql://other/sample".write(
+                to: self.root.appending(path: "app.yml"), atomically: true, encoding: .utf8)
+            return true
+        })
+        denied("target_not_found", using: launch)
+        XCTAssertEqual(reads, 0)
+    }
+
+    func testNoSpawnWhenOneCredentialIsUnavailable() {
+        let database = DatabaseRead(file: file, credentialExists: { _ in true }, readCredential: { id in
+            if id == self.registry.connections[1].credentialID { throw DatabaseReadError("sensitive_driver_error") }
+            return "fixture"
+        })
+        denied("credential_unavailable", using: ProgramLaunch(database: database, confirm: { _ in true }))
+    }
+
+    func testExplicitSourcePurposeAndEnvironmentFile() throws {
+        registry.grants[0].purpose = "special"
+        registry = try file.save(registry)
+        try "HOST=localhost\nDB=sample\nUSER=reader\n".write(to: root.appending(path: ".env"),
+                                                               atomically: true, encoding: .utf8)
+        let source = ProgramSource(kind: .postgresql, config: ".env", accountKey: "USER",
+                                   passwordEnv: "DB_PASSWORD", hostKey: "HOST", resourceKey: "DB", purpose: "special")
+        let check = ProgramRequest(directory: root.path, sources: [source, request.sources[1]])
+        XCTAssertEqual(try runner.perform(check)["count"] as? Int, 2)
+        XCTAssertEqual(reads + approvals, 0)
+    }
+
+    func testPropertiesAndSQLServerTarget() throws {
+        let source = ProgramSource(kind: .sqlServer, config: "app.properties", accountKey: "db.user",
+                                   passwordEnv: "DB_PASSWORD", urlKey: "db.url")
+        try "db.user=reader\ndb.url=jdbc:sqlserver://localhost;databaseName=sample;encrypt=true"
+            .write(to: root.appending(path: "app.properties"), atomically: true, encoding: .utf8)
+        let target = try source.target(in: root.resolvingSymlinksInPath())
+        XCTAssertTrue(target.matchesProgram(ConnectionTarget(kind: .sqlServer, address: "localhost:1433",
+                                                            resource: "sample", account: "reader")))
+    }
+
+
+    @MainActor
+    func testConfirmationDefaultsToCancelAndExplainsAccountPermissions() async throws {
+        _ = NSApplication.shared
+        let review = ProgramLaunch.Review(command: ["/example/runtime", "example"],
+                                          directory: "/example/project", mappings: ["demo → DB_PASSWORD"])
+        let alert = ProgramConfirmation.makeAlert(review)
+        XCTAssertEqual(alert.buttons.count, 2)
+        XCTAssertEqual(alert.buttons[0].title, "取消")
+        XCTAssertEqual(alert.buttons[0].keyEquivalent, "\r")
+        XCTAssertTrue(alert.buttons[1].keyEquivalent.isEmpty)
+        XCTAssertTrue(alert.informativeText.contains("数据库账号"))
+        let details = try XCTUnwrap((alert.accessoryView as? NSScrollView)?.documentView as? NSTextView)
+        for text in review.command + [review.directory] + review.mappings {
+            XCTAssertTrue(details.string.contains(text))
+        }
+    }
+
+    func testProgramIsIndependentOfDirectOperationSwitches() throws {
+        for operation in [PermitOperation.read, .write, .ddl] {
+            registry.connections[0].setEnabled(false, for: PermitCapability(operation: operation))
+        }
+        registry = try file.save(registry)
+        request.command = nil
+        XCTAssertEqual(try runner.perform(request)["count"] as? Int, 2)
+        registry.connections[0].setEnabled(false, for: PermitCapability(operation: .program))
+        registry = try file.save(registry)
+        denied("capability_disabled")
+        XCTAssertEqual(reads + approvals, 0)
+    }
+}

@@ -4,6 +4,7 @@ import Foundation
 // Only the desktop app owns a listener. Each request uses a new local connection.
 private enum ServiceRequest: Codable {
     case check(Data)
+    case program(ProgramRequest)
     case probe(connection: String, purpose: String)
     case databaseRead(connection: String, purpose: String, sql: String)
 }
@@ -29,6 +30,18 @@ struct PermitServiceClient {
         guard let code = reply["decision"] as? String else { throw IPC.unavailable }
         guard code == "allowed" && reply["connected"] as? Bool == true else { throw DatabaseReadError(code) }
         return reply
+    }
+
+    func program(_ request: ProgramRequest) throws -> [String: Any] {
+        let reply = try send(.program(request))
+        guard let code = reply["decision"] as? String else { throw IPC.unavailable }
+        guard code == "allowed" else { throw DatabaseReadError(code) }
+        if request.command != nil {
+            guard let pid = reply["pid"] as? Int, pid > 0 else { throw IPC.unavailable }
+            return ["decision": code, "pid": pid]
+        }
+        guard let count = reply["count"] as? Int, count == request.sources.count else { throw IPC.unavailable }
+        return ["decision": code, "count": count]
     }
 
     private func send(_ request: ServiceRequest) throws -> [String: Any] {
@@ -65,6 +78,9 @@ final class PermitService {
 
     init(directory: String = PermitService.directory,
          check: @escaping @Sendable (Data) -> PermitDecision = { PermitService.evaluate($0) },
+         program: @escaping @Sendable (ProgramRequest) throws -> [String: Any] = {
+             try ProgramLaunch().perform($0)
+         },
          probe: @escaping @Sendable (String, String) throws -> [String: Any] = {
              try DatabaseRead().probe(connection: $0, purpose: $1)
          },
@@ -109,6 +125,8 @@ final class PermitService {
                     let reply: [String: Any]
                     do {
                         switch request {
+                        case .program(let request):
+                            reply = try program(request)
                         case .check(let input):
                             reply = ["decision": check(input).rawValue]
                         case .probe(let alias, let purpose):
