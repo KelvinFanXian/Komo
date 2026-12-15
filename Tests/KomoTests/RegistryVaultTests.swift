@@ -71,7 +71,7 @@ final class RegistryVaultTests: XCTestCase {
                                                      attributes: [.posixPermissions: 0o600]))
         try file.prepare()
         let migrated = try file.load()
-        XCTAssertEqual(migrated.version, 4)
+        XCTAssertEqual(migrated.version, PermitRegistry.currentVersion)
         XCTAssertTrue(migrated.connections.isEmpty)
         XCTAssertNotEqual(try Data(contentsOf: record), oldData)
         XCTAssertEqual(try file.keys.read(), key)

@@ -171,6 +171,10 @@ struct PermitGrant: Codable, Identifiable {
     var expiresAt: Date
     let grantedAt: Date
     var revokedAt: Date?
+    var pausedAt: Date?
+
+    // Pausing blocks use, but the grant remains current for editing and revocation.
+    var isPaused: Bool { pausedAt != nil }
 
     var capability: PermitCapability { PermitCapability(operation: operation) }
 
@@ -217,7 +221,8 @@ enum PermitDecision: String, Codable {
 }
 
 struct PermitRegistry: Codable {
-    static let currentVersion = 4
+    // Older clients must not silently ignore grant pauses after the next save.
+    static let currentVersion = 5
     fileprivate(set) var version = Self.currentVersion
     var revision: UUID?
     var connections: [PermitConnection] = []
@@ -274,6 +279,14 @@ struct PermitRegistry: Codable {
         return connection.paused ? .connection : nil
     }
 
+    mutating func setGrantPaused(_ paused: Bool, id: UUID, at date: Date) -> Bool {
+        guard let index = grants.firstIndex(where: { $0.id == id }),
+              let connection = connections.first(where: { $0.id == grants[index].connectionID }),
+              grants[index].isCurrent(for: connection, at: date) else { return false }
+        grants[index].pausedAt = paused ? date : nil
+        return true
+    }
+
     @discardableResult
     mutating func revoke(_ grantIDs: Set<UUID>, for connection: PermitConnection, at date: Date) -> Bool {
         var revoked = false
@@ -304,7 +317,12 @@ struct PermitRegistry: Codable {
         guard connection.target.isComplete, connection.target.kind.operations.contains(grant.operation),
               grant.isValid, grant.isCurrent(for: connection, at: date),
               !grants.contains(where: { $0.id == grant.id }) else { return false }
-        if let previousID, !revoke([previousID], for: connection, at: date) { return false }
+        var grant = grant
+        if let previousID {
+            guard let previous = grants.first(where: { $0.id == previousID }),
+                  revoke([previousID], for: connection, at: date) else { return false }
+            grant.pausedAt = previous.pausedAt
+        }
         if enablingCapability && !connection.isEnabled(grant.capability) {
             let olderScopes = grants.filter { $0.capability == grant.capability && $0.isCurrent(for: connection, at: date) }
             revoke(Set(olderScopes.map(\.id)), for: connection, at: date)
@@ -323,11 +341,13 @@ struct PermitRegistry: Codable {
         guard connection.target.isComplete else { return .incompleteTarget }
         guard connection.target.kind.operations.contains(request.operation) else { return .wrongOperation }
         let capability = PermitCapability(operation: request.operation)
-        guard grants.contains(where: {
+        let matching = grants.filter {
             $0.isCurrent(for: connection, at: now) && $0.capability == capability &&
             $0.purpose == request.purpose
-        }) else { return .noGrant }
+        }
+        guard !matching.isEmpty else { return .noGrant }
         guard connection.isEnabled(capability) else { return .disabledCapability }
+        guard matching.contains(where: { !$0.isPaused }) else { return .paused }
         guard let credentialID = connection.credentialID, credentialExists(credentialID) else {
             return .missingCredential
         }

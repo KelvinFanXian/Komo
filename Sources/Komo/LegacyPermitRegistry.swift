@@ -9,7 +9,8 @@ extension PermitRegistry {
               let version = root["version"] as? Int, (1...currentVersion).contains(version),
               let connections = root["connections"] as? [Record],
               let grants = root["grants"] as? [Record] else { throw PermitStorageError.invalidData }
-        if version == currentVersion { return data }
+        // Version 4 already contains database records only. Missing pausedAt means active.
+        if version >= 4 { return data }
 
         func isAPI(_ record: Record) -> Bool {
             (record["target"] as? Record)?["kind"] as? String == "api"

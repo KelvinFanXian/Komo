@@ -39,6 +39,12 @@ final class KomoMCPTests: XCTestCase {
         XCTAssertEqual(credentialReads, 0)
 
         registry.connections[0].paused = false
+        let grantID = registry.grants[0].id
+        XCTAssertTrue(registry.setGrantPaused(true, id: grantID, at: .now))
+        registry = try file.save(registry)
+        XCTAssertEqual(try call(purpose: "fixture", database: database), "paused")
+        XCTAssertEqual(credentialReads, 0)
+        XCTAssertTrue(registry.setGrantPaused(false, id: grantID, at: .now))
         _ = try file.save(registry)
         XCTAssertEqual(try call(purpose: "fixture", database: database), "credential_unavailable")
         XCTAssertEqual(credentialReads, 1)
@@ -72,6 +78,15 @@ final class KomoMCPTests: XCTestCase {
             }
             XCTAssertThrowsError(try database.probe(connection: "sample", purpose: "other", connect: connect))
             XCTAssertEqual(reads, 0)
+            let grantID = registry.grants[0].id
+            XCTAssertTrue(registry.setGrantPaused(true, id: grantID, at: .now))
+            registry = try file.save(registry)
+            XCTAssertThrowsError(try database.probe(connection: "sample", purpose: "check", connect: connect)) {
+                XCTAssertEqual(($0 as? DatabaseReadError)?.code, "paused")
+            }
+            XCTAssertEqual(reads, 0)
+            XCTAssertTrue(registry.setGrantPaused(false, id: grantID, at: .now))
+            registry = try file.save(registry)
             let reply = try database.probe(connection: "sample", purpose: "check", connect: connect)
             XCTAssertEqual(reply["connected"] as? Bool, true)
             XCTAssertEqual(Set(reply.keys), ["decision", "connected"])

@@ -5,10 +5,20 @@ import UniformTypeIdentifiers
 
 private enum ConnectionVisualStatus {
     case active, paused(PermitPauseScope), missingCredential, ungranted
+    case grantsPaused, partiallyPaused
+
+    func includingPauses(in grants: [PermitGrant]) -> Self {
+        if case .paused = self { return self }
+        guard grants.contains(where: \.isPaused) else { return self }
+        if grants.allSatisfy(\.isPaused) { return .grantsPaused }
+        return .partiallyPaused
+    }
 
     var label: String {
         switch self {
         case .active: "许可有效"
+        case .grantsPaused: "授权已暂停"
+        case .partiallyPaused: "部分授权已暂停"
         case .paused(.all): "全局已暂停"
         case .paused(.group): "分组已暂停"
         case .paused(.connection): "连接已暂停"
@@ -20,7 +30,7 @@ private enum ConnectionVisualStatus {
     var symbol: String {
         switch self {
         case .active: "checkmark"
-        case .paused: "pause.fill"
+        case .paused, .grantsPaused, .partiallyPaused: "pause.fill"
         case .missingCredential: "key.fill"
         case .ungranted: "minus"
         }
@@ -29,15 +39,15 @@ private enum ConnectionVisualStatus {
     var color: Color {
         switch self {
         case .active: Color(red: 0.08, green: 0.48, blue: 0.34)
-        case .paused: Color(red: 0.69, green: 0.18, blue: 0.28)
-        case .missingCredential: Palette.amber
+        case .paused, .grantsPaused: Color(red: 0.69, green: 0.18, blue: 0.28)
+        case .missingCredential, .partiallyPaused: Palette.amber
         case .ungranted: Color(red: 0.46, green: 0.49, blue: 0.55)
         }
     }
 
     var needsCapabilityMarker: Bool {
         switch self {
-        case .paused, .missingCredential: true
+        case .paused, .grantsPaused, .partiallyPaused, .missingCredential: true
         case .active, .ungranted: false
         }
     }
@@ -416,13 +426,14 @@ struct ConnectionPermitView: View {
         let grants = registry.grants.filter { $0.connectionID == connection.id }.sorted { $0.grantedAt > $1.grantedAt }
         let current = grants.filter { $0.isCurrent(for: connection, at: now) }
         let enabled = current.filter { connection.isEnabled($0.capability) }
-        let capabilities = Set(enabled.map(\.capability)).sorted(by: capabilityOrder)
+        let grouped = Dictionary(grouping: enabled, by: \.capability)
+        let capabilities = grouped.keys.sorted(by: capabilityOrder)
         let history = grants.filter { !$0.isCurrent(for: connection, at: now) || !connection.isEnabled($0.capability) }
         let status = cardStatus(connection, capabilities: capabilities, hasCredential: hasCredential)
 
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 11) {
-                ConnectionTypeIcon(kind: connection.target.kind, status: status)
+                ConnectionTypeIcon(kind: connection.target.kind, status: status.includingPauses(in: enabled))
                 VStack(alignment: .leading, spacing: 5) {
                     Button {
                         if expanded { expandedConnections.remove(connection.id) }
@@ -444,10 +455,10 @@ struct ConnectionPermitView: View {
             }
 
             if !capabilities.isEmpty {
-                capabilityList(capabilities, connection: connection, status: status)
+                capabilityList(capabilities, connection: connection, status: status, grants: grouped)
                     .padding(.leading, 49)
-                if let selection = selectedCapabilities[connection.id], capabilities.contains(selection) {
-                    capabilityDetails(selection, connection: connection, grants: enabled.filter { $0.capability == selection })
+                if let selection = selectedCapabilities[connection.id], let grants = grouped[selection] {
+                    capabilityDetails(selection, connection: connection, grants: grants)
                         .padding(.leading, 49)
                 }
             }
@@ -563,11 +574,12 @@ struct ConnectionPermitView: View {
     }
 
     private func capabilityList(_ capabilities: [PermitCapability], connection: PermitConnection,
-                                status: ConnectionVisualStatus) -> some View {
+                                status: ConnectionVisualStatus, grants: [PermitCapability: [PermitGrant]]) -> some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 6) {
                 ForEach(capabilities) { capability in
-                    capabilityChip(capability, connection: connection, status: status)
+                    capabilityChip(capability, connection: connection,
+                                   status: status.includingPauses(in: grants[capability] ?? []))
                 }
             }
             .fixedSize(horizontal: true, vertical: false)
@@ -575,7 +587,8 @@ struct ConnectionPermitView: View {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: 6, alignment: .leading)],
                       alignment: .leading, spacing: 6) {
                 ForEach(capabilities) { capability in
-                    capabilityChip(capability, connection: connection, status: status)
+                    capabilityChip(capability, connection: connection,
+                                   status: status.includingPauses(in: grants[capability] ?? []))
                 }
             }
         }
@@ -636,7 +649,15 @@ struct ConnectionPermitView: View {
             }
             ForEach(grants) { grant in
                 HStack(spacing: 8) {
+                    if grant.isPaused {
+                        let overlaps = grants.contains { !$0.isPaused && $0.purpose == grant.purpose }
+                        Image(systemName: overlaps ? "exclamationmark.triangle.fill" : "pause.circle.fill")
+                            .foregroundStyle(overlaps ? Palette.amber : ConnectionVisualStatus.grantsPaused.color)
+                            .hoverTip(overlaps ? "本条已暂停，仍有相同口令的有效授权" : "本条授权已暂停")
+                            .accessibilityLabel(overlaps ? "已暂停，仍有同口令授权" : "授权已暂停")
+                    }
                     Text(grant.purpose)
+                        .foregroundStyle(grant.isPaused ? Color.secondary : Palette.ink)
                         .lineLimit(1)
                         .help(grant.purpose)
                     Text(grantSummary(grant)).foregroundStyle(.secondary)
@@ -646,10 +667,16 @@ struct ConnectionPermitView: View {
                         ActionIconButton(title: "测试连接", symbol: testingGrant == grant.id ? "hourglass" : "bolt") {
                             testConnection(connection, grant: grant)
                         }
-                        .disabled(testingGrant != nil || registry.pauseScope(for: connection) != nil || connection.credentialID == nil)
+                        .disabled(grant.isPaused || testingGrant != nil || registry.pauseScope(for: connection) != nil
+                                  || connection.credentialID == nil)
                     }
                     ActionIconButton(title: "复制许可请求", symbol: "doc.on.doc") {
                         copyRequest(grant, for: connection)
+                    }
+                    ActionIconButton(title: grant.isPaused ? "恢复此条授权" : "暂停此条授权",
+                                     symbol: grant.isPaused ? "play.fill" : "pause.fill",
+                                     tint: grant.isPaused ? Palette.teal : Palette.indigo) {
+                        toggleGrantPause(grant)
                     }
                     Button("调整") {
                         editor = .grant(GrantEdit(connection: connection, original: grant))
@@ -814,6 +841,15 @@ struct ConnectionPermitView: View {
             return
         }
         if persist(updated) { editor = nil }
+    }
+
+    private func toggleGrantPause(_ grant: PermitGrant) {
+        var updated = registry
+        guard updated.setGrantPaused(!grant.isPaused, id: grant.id, at: .now) else {
+            errorMessage = "授权已失效，请重新查看。"
+            return
+        }
+        _ = persist(updated)
     }
 
     private func revoke(_ request: RevokeRequest) {

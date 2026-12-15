@@ -33,6 +33,11 @@ final class PermitServiceTests: XCTestCase {
             registry = try file.save(registry)
             XCTAssertEqual(client.check(input), .paused)
             registry.connections[0].paused = false
+            let grantID = registry.grants[0].id
+            XCTAssertTrue(registry.setGrantPaused(true, id: grantID, at: .now))
+            registry = try file.save(registry)
+            XCTAssertEqual(client.check(input), .paused)
+            XCTAssertTrue(registry.setGrantPaused(false, id: grantID, at: .now))
             _ = try file.save(registry)
             XCTAssertEqual(client.check(input), .allowed)
         }

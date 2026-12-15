@@ -96,7 +96,7 @@ codex mcp get komo
 {"connection":"demo-pg","purpose":"check","sql":"SELECT 1 AS probe"}
 ```
 
-如果想确认权限是否即时生效，在 Komo 中暂停该连接并重发同一请求。看到 `paused` 后取消连接暂停，再发一次，预期恢复成功。
+如果想确认权限是否即时生效，在 Komo 中点开读权限，暂停对应口令的授权并重发同一请求。确认没有相同口令的其他读授权。看到 `paused` 后恢复该条授权，再发一次，预期恢复成功。
 
 ## 常见问题
 
@@ -108,7 +108,7 @@ codex mcp get komo
 | `local_state_unavailable` | 检查本机钥匙串和许可登记是否可用。升级后仍在运行的旧 MCP 进程需重新加载。不要删除密钥或手工改登记文件。 |
 | `unknown_connection` | 用卡片上的连接代号，核对是否与登记一致。 |
 | `no_valid_grant` | 核对口令、操作和有效期。在 Komo 中选择相应授权，按登记值重试。 |
-| `paused`、`capability_disabled` | 在 Komo 中查看连接、分组和全局的暂停状态，或查看相应能力是否被停用。 |
+| `paused`、`capability_disabled` | 在 Komo 中查看该条授权、连接、分组和全局的暂停状态，或查看相应能力是否被停用。 |
 | `missing_credential`、`credential_unavailable` | 确认连接已登记凭据，并确认 Komo 可以访问对应的本机钥匙串。 |
 | `postgres_driver_unavailable` | 安装 Homebrew 的 `libpq`，再重试。 |
 | `mysql_driver_unavailable`、`redis_driver_unavailable` | 安装对应的本机驱动并重启 Komo。 |

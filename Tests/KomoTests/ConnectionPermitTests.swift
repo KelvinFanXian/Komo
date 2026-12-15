@@ -143,6 +143,99 @@ final class ConnectionPermitTests: XCTestCase {
         XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .noGrant)
     }
 
+    func testSingleGrantPauseIsIndependentOfOtherPurposesOperationsAndParents() throws {
+        let (initial, connection) = fixture(operation: .write)
+        var registry = initial
+        let write = registry.grants[0]
+        var read = write
+        read.id = UUID()
+        read.operation = .read
+        var other = write
+        other.id = UUID()
+        other.purpose = "other"
+        registry.grants += [read, other]
+        func decision(_ grant: PermitGrant) -> PermitDecision {
+            registry.decision(for: grant.request(for: connection.alias), at: now) { _ in true }
+        }
+
+        XCTAssertTrue(registry.setGrantPaused(true, id: write.id, at: now))
+        XCTAssertEqual(decision(write), .paused)
+        XCTAssertEqual(decision(read), .allowed)
+        XCTAssertEqual(decision(other), .allowed)
+        registry.setAllPaused(true)
+        registry.setPaused(true, for: .database)
+        registry.connections[0].paused = true
+        registry.setAllPaused(false)
+        registry.setPaused(false, for: .database)
+        registry.connections[0].paused = false
+        XCTAssertEqual(decision(write), .paused)
+        XCTAssertEqual(decision(read), .allowed)
+
+        registry.connections[0].paused = true
+        XCTAssertTrue(registry.setGrantPaused(false, id: write.id, at: now))
+        XCTAssertEqual(decision(write), .paused)
+        registry.connections[0].paused = false
+        XCTAssertEqual(decision(write), .allowed)
+        XCTAssertEqual(registry.grants[0].expiresAt, write.expiresAt)
+    }
+
+    func testPausedGrantSurvivesAdjustmentAndCannotReviveAfterRevokeOrExpiry() {
+        let (initial, connection) = fixture(operation: .ddl)
+        var registry = initial
+        let first = registry.grants[0]
+        XCTAssertTrue(registry.setGrantPaused(true, id: first.id, at: now))
+        var replacement = first
+        replacement.id = UUID()
+        replacement.purpose = "updated"
+        XCTAssertTrue(registry.applyGrant(replacement, replacing: first.id, at: now))
+        XCTAssertFalse(registry.setGrantPaused(false, id: first.id, at: now))
+        let request = replacement.request(for: connection.alias)
+        XCTAssertEqual(registry.decision(for: request, at: now) { _ in
+            XCTFail("A paused grant must not consult the keychain")
+            return true
+        }, .paused)
+        XCTAssertFalse(registry.setGrantPaused(false, id: replacement.id, at: replacement.expiresAt))
+        XCTAssertEqual(registry.decision(for: request, at: replacement.expiresAt) { _ in true }, .noGrant)
+        XCTAssertTrue(registry.revoke([replacement.id], for: connection, at: now))
+        XCTAssertFalse(registry.setGrantPaused(false, id: replacement.id, at: now))
+        XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .noGrant)
+    }
+
+    func testOnlyAnUnpausedMatchingGrantCanAllowAnOverlappingRequest() {
+        let (initial, connection) = fixture(operation: .read)
+        var registry = initial
+        let first = registry.grants[0]
+        var duplicate = first
+        duplicate.id = UUID()
+        registry.grants.append(duplicate)
+        let request = first.request(for: connection.alias)
+        XCTAssertTrue(registry.setGrantPaused(true, id: first.id, at: now))
+        XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .allowed)
+        XCTAssertTrue(registry.setGrantPaused(true, id: duplicate.id, at: now))
+        XCTAssertEqual(registry.decision(for: request, at: now) { _ in true }, .paused)
+    }
+
+    func testVersionFourGrantDefaultsToActiveAndPausePersistsOnSave() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = PermitFile(directory: directory)
+        let (initial, connection) = fixture(operation: .read)
+        let data = try JSONEncoder().encode(initial)
+        var raw = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        raw["version"] = 4
+        let old = try JSONSerialization.data(withJSONObject: raw)
+        XCTAssertEqual(try PermitRegistry.upgradedData(old), old)
+        var registry = try JSONDecoder().decode(PermitRegistry.self, from: old)
+        let grant = registry.grants[0]
+        XCTAssertFalse(grant.isPaused)
+        XCTAssertTrue(registry.setGrantPaused(true, id: grant.id, at: now))
+        _ = try file.save(registry)
+        let saved = try file.load()
+        XCTAssertEqual(saved.version, 5)
+        XCTAssertEqual(saved.grants[0].pausedAt, now)
+        XCTAssertEqual(saved.decision(for: grant.request(for: connection.alias), at: now) { _ in true }, .paused)
+    }
+
     func testPauseScopesComposeAndResumingKeepsExistingGrants() throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -225,7 +318,7 @@ final class ConnectionPermitTests: XCTestCase {
         registry.setAllPaused(true)
         _ = try file.save(registry)
         registry = try file.load()
-        XCTAssertEqual(registry.version, 4)
+        XCTAssertEqual(registry.version, PermitRegistry.currentVersion)
         XCTAssertEqual(registry.pauseScope(for: connection), .all)
         XCTAssertEqual(registry.grants.map(\.id), fixtureRegistry.grants.map(\.id))
     }
