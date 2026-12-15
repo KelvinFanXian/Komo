@@ -3,11 +3,17 @@ import CoreTransferable
 import SwiftUI
 import UniformTypeIdentifiers
 
-private enum ConnectionVisualStatus {
+enum ConnectionVisualStatus: Equatable {
     case active, paused(PermitPauseScope), missingCredential, ungranted
     case grantsPaused, partiallyPaused
 
-    func includingPauses(in grants: [PermitGrant]) -> Self {
+    func connectionBadge(for enabled: [PermitGrant]) -> Self {
+        guard !enabled.isEmpty, enabled.allSatisfy(\.isPaused) else { return self }
+        if case .paused = self { return self }
+        return .grantsPaused
+    }
+
+    func capabilityBadge(for grants: [PermitGrant]) -> Self {
         if case .paused = self { return self }
         guard grants.contains(where: \.isPaused) else { return self }
         if grants.allSatisfy(\.isPaused) { return .grantsPaused }
@@ -433,7 +439,7 @@ struct ConnectionPermitView: View {
 
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 11) {
-                ConnectionTypeIcon(kind: connection.target.kind, status: status.includingPauses(in: enabled))
+                ConnectionTypeIcon(kind: connection.target.kind, status: status.connectionBadge(for: enabled))
                 VStack(alignment: .leading, spacing: 5) {
                     Button {
                         if expanded { expandedConnections.remove(connection.id) }
@@ -579,7 +585,7 @@ struct ConnectionPermitView: View {
             HStack(spacing: 6) {
                 ForEach(capabilities) { capability in
                     capabilityChip(capability, connection: connection,
-                                   status: status.includingPauses(in: grants[capability] ?? []))
+                                   status: status.capabilityBadge(for: grants[capability] ?? []))
                 }
             }
             .fixedSize(horizontal: true, vertical: false)
@@ -588,7 +594,7 @@ struct ConnectionPermitView: View {
                       alignment: .leading, spacing: 6) {
                 ForEach(capabilities) { capability in
                     capabilityChip(capability, connection: connection,
-                                   status: status.includingPauses(in: grants[capability] ?? []))
+                                   status: status.capabilityBadge(for: grants[capability] ?? []))
                 }
             }
         }

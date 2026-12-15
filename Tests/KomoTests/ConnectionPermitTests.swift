@@ -5,6 +5,30 @@ import XCTest
 final class ConnectionPermitTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 2_000_000_000)
 
+    func testConnectionBadgeOnlyShowsPauseWhenEveryEnabledGrantIsPaused() {
+        let (registry, _) = fixture(operation: .read)
+        var read = registry.grants[0]
+        var write = read
+        write.id = UUID()
+        write.operation = .write
+        write.pausedAt = now
+        let status = ConnectionVisualStatus.active
+        XCTAssertEqual(status.connectionBadge(for: [read, write]), .active)
+        XCTAssertEqual(status.capabilityBadge(for: [read]), .active)
+        XCTAssertEqual(status.capabilityBadge(for: [write]), .grantsPaused)
+        XCTAssertEqual(ConnectionVisualStatus.missingCredential.connectionBadge(for: [read, write]), .missingCredential)
+        XCTAssertEqual(ConnectionVisualStatus.ungranted.connectionBadge(for: []), .ungranted)
+        for scope in [PermitPauseScope.connection, .group, .all] {
+            XCTAssertEqual(ConnectionVisualStatus.paused(scope).connectionBadge(for: [read, write]), .paused(scope))
+        }
+        write.operation = .read
+        XCTAssertEqual(status.capabilityBadge(for: [read, write]), .partiallyPaused)
+        XCTAssertEqual(status.connectionBadge(for: [read, write]), .active)
+        read.pausedAt = now
+        XCTAssertEqual(status.connectionBadge(for: [read, write]), .grantsPaused)
+        XCTAssertEqual(ConnectionVisualStatus.paused(.all).connectionBadge(for: [read, write]), .paused(.all))
+    }
+
     func testDatabaseOperationsMatchPurposeWithoutBatchAndPreserveLegacyGrants() throws {
         for operation in [PermitOperation.read, .write, .ddl] {
             let (fixtureRegistry, connection) = fixture(operation: operation,
