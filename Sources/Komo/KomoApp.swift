@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import SwiftUI
 
@@ -83,10 +84,40 @@ private final class KomoDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+// MenuBarExtra and the main scene can each be the key window. Track the
+// hosting views explicitly so a menu click never raises a panel or tooltip.
+@MainActor
+final class WindowReference {
+    weak var anchor: NSView?
+    var window: NSWindow? { anchor?.window }
+
+    func bringForward() {
+        guard let window else { return }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        window.attachedSheet?.makeKey()
+    }
+}
+
+struct WindowAnchor: NSViewRepresentable {
+    let reference: WindowReference
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        reference.anchor = view
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        reference.anchor = view
+    }
+}
+
 struct KomoApp: App {
     @NSApplicationDelegateAdaptor(KomoDelegate.self) private var delegate
     @StateObject private var store = MonitorStore()
     @State private var module: MonitorModule = .services
+    @State private var mainWindow = WindowReference()
 
     var body: some Scene {
         Window("Komo · Agent 开发监控", id: "main") {
@@ -100,6 +131,7 @@ struct KomoApp: App {
             }
             .environmentObject(store)
             .frame(minWidth: 760, minHeight: 540)
+            .background(WindowAnchor(reference: mainWindow))
         }
         .defaultSize(width: 980, height: 690)
         .commands {
@@ -111,7 +143,7 @@ struct KomoApp: App {
         }
 
         MenuBarExtra("Komo", systemImage: "eye") {
-            MenuPanelView(module: $module)
+            MenuPanelView(module: $module, mainWindow: mainWindow)
                 .environmentObject(store)
         }
         .menuBarExtraStyle(.window)

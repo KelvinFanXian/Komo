@@ -448,6 +448,8 @@ struct MenuPanelView: View {
     @EnvironmentObject private var store: MonitorStore
     @Environment(\.openWindow) private var openWindow
     @Binding var module: MonitorModule
+    let mainWindow: WindowReference
+    @State private var panel = WindowReference()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -479,13 +481,19 @@ struct MenuPanelView: View {
         }
         .padding(16)
         .frame(width: 260)
+        .background(WindowAnchor(reference: panel))
         .task { store.startPolling() }
     }
 
     private func moduleButton(_ destination: MonitorModule) -> some View {
         Button(destination.title, systemImage: destination.symbol) {
             module = destination
+            panel.window?.orderOut(nil)
+            if NSApp.isHidden { NSApp.unhide(nil) }
+            NSApp.activate()
             openWindow(id: "main")
+            // Let SwiftUI finish dismissing the menu and opening the scene first.
+            DispatchQueue.main.async { mainWindow.bringForward() }
         }
         .controlSize(.small)
     }
