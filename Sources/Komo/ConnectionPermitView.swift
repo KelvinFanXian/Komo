@@ -164,6 +164,7 @@ struct ConnectionPermitView: View {
     @State private var search = ""
     @State private var collapsedGroups: Set<PermitGroup> = []
     @State private var expandedConnections: Set<UUID> = []
+    @State private var verifiedPinID: UUID?
     @State private var selectedCapabilities: [UUID: PermitCapability] = [:]
     @State private var editor: Editor?
     @State private var testingGrant: UUID?
@@ -479,6 +480,10 @@ struct ConnectionPermitView: View {
 
             if expanded {
                 Divider()
+                if verifiedPinID == connection.id, connection.serverCertificate != nil {
+                    Label("服务器证书已保存并回读确认", systemImage: "checkmark.shield.fill")
+                        .font(.caption).foregroundStyle(.green)
+                }
                 connectionDetail(connection, current: current, history: history, now: now, hasCredential: hasCredential)
             }
         }
@@ -562,6 +567,7 @@ struct ConnectionPermitView: View {
             ActionIconButton(title: "编辑连接和凭据",
                              symbol: needsCredential ? "key" : "pencil",
                              tint: needsCredential ? Palette.amber : Palette.indigo) {
+                verifiedPinID = nil
                 editor = .connection(connection)
             }
             ActionIconButton(title: "授权 Agent 直接访问", symbol: "checkmark.shield",
@@ -935,6 +941,16 @@ struct ConnectionPermitView: View {
             if let insertedID { removeKeychainItem(insertedID) }
             return false
         }
+        if connection.target.kind == .sqlServer, previous?.serverCertificate != connection.serverCertificate {
+            // The write already succeeded. Preserve any newly stored credential if verification fails.
+            do {
+                registry = try file.verifiedTLSRegistry(for: connection)
+                verifiedPinID = connection.serverCertificate == nil ? nil : connection.id
+            } catch {
+                errorMessage = "已提交保存，但无法确认该连接的证书设置。请关闭编辑页，重新打开连接许可核对「只读 TLS」。"
+                return false
+            }
+        }
         expandedConnections.insert(connection.id)
         if let priorID = previous?.credentialID, priorID != connection.credentialID, !updated.referencesCredential(priorID) {
             removeKeychainItem(priorID)
@@ -974,17 +990,26 @@ private struct ConnectionPermitEditor: View {
         secret.isEmpty && !removeCredential && canSave
     }
 
-    private var pinSaver: ((Data) -> Void)? {
-        guard canSavePinOnly else { return nil }
-        return { der in savePin(der) }
+    private func accept(_ confirmation: ConfirmedCertificate) {
+        let shouldSave = confirmation.saveImmediately && canSavePinOnly
+        do {
+            var current = draft
+            try confirmation.apply(to: &current)
+            draft = current
+            errorMessage = nil
+            if shouldSave, onSave(current, "", false) { dismiss() }
+        } catch {
+            errorMessage = "目标已变化或证书已失效，未保存。请重新获取。"
+            return
+        }
     }
 
-    private func savePin(_ der: Data) {
-        guard canSavePinOnly else { return }
-        var updated = original
-        updated.serverCertificate = der
+    private func save() {
+        guard canSave else { return }
         errorMessage = nil
-        if onSave(updated, "", false) { dismiss() }
+        let name = draft.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        draft.displayName = name.isEmpty ? nil : name
+        if onSave(draft, secret, removeCredential) { dismiss() }
     }
 
     private var canSave: Bool {
@@ -1029,7 +1054,11 @@ private struct ConnectionPermitEditor: View {
             }
             if draft.target.kind == .sqlServer {
                 SQLServerTrustEditor(certificate: $draft.serverCertificate, target: draft.target,
-                                     saveImmediately: pinSaver)
+                                     saveImmediately: canSavePinOnly, onConfirm: accept)
+                if draft.serverCertificate != original.serverCertificate {
+                    Text("TLS 设置尚未保存。请点「保存」使其生效。")
+                        .font(.caption).foregroundStyle(.orange)
+                }
             }
             Section("本机钥匙串") {
                 SecureField("新凭据", text: $secret, prompt: Text("密码或令牌"))
@@ -1048,12 +1077,7 @@ private struct ConnectionPermitEditor: View {
                     errorMessage = nil
                     dismiss()
                 }
-                Button("保存") {
-                    errorMessage = nil
-                    let name = draft.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    draft.displayName = name.isEmpty ? nil : name
-                    if onSave(draft, secret, removeCredential) { dismiss() }
-                }
+                Button("保存", action: save)
                 .keyboardShortcut(.defaultAction)
                 .disabled(!canSave)
             }
@@ -1067,7 +1091,9 @@ private struct ConnectionPermitEditor: View {
 private struct SQLServerTrustEditor: View {
     @Binding var certificate: Data?
     let target: ConnectionTarget
-    let saveImmediately: ((Data) -> Void)?
+    let saveImmediately: Bool
+    let onConfirm: (ConfirmedCertificate) -> Void
+    @State private var confirmed: ConfirmedCertificate?
     @State private var importing = false
     @State private var candidate: ServerCertificate?
     @State private var problem: String?
@@ -1140,6 +1166,7 @@ private struct SQLServerTrustEditor: View {
         }
         .onChange(of: target) {
             fetchID = nil
+            confirmed = nil
             candidate = nil
             matched = false
             problem = nil
@@ -1159,7 +1186,13 @@ private struct SQLServerTrustEditor: View {
                 problem = "请使用一张有效期内的 DER 或 PEM 服务器公钥证书，不含私钥或证书链。"
             }
         }
-        .sheet(isPresented: Binding(get: { candidate != nil }, set: { if !$0 { candidate = nil } })) {
+        .sheet(isPresented: Binding(get: { candidate != nil }, set: { if !$0 { candidate = nil } }),
+               onDismiss: {
+                   // Do not dismiss the connection editor while the certificate sheet is still presented.
+                   guard let selection = confirmed else { return }
+                   confirmed = nil
+                   onConfirm(selection)
+               }) {
             if let pin = candidate {
                 VStack(alignment: .leading, spacing: 14) {
                     Label(certificate == nil ? "信任这台服务器的证书？" : "服务器证书已更换，请重新核对",
@@ -1179,20 +1212,15 @@ private struct SQLServerTrustEditor: View {
                     }
                     Text("获取到证书不能单独证明服务器身份。请确认网络和目标可信，有疑问时通过独立渠道核对指纹。保存后仅此连接以证书精确匹配替代系统证书链和主机名验证。")
                         .fixedSize(horizontal: false, vertical: true)
-                    if saveImmediately == nil {
+                    if !saveImmediately {
                         Text("确认后请在编辑页保存其他改动。").foregroundStyle(.secondary)
                     }
                     HStack {
                         Spacer()
                         Button("取消", role: .cancel) { candidate = nil }.keyboardShortcut(.cancelAction)
-                        Button(saveImmediately == nil ? "使用此证书" : "信任并保存") {
+                        Button(saveImmediately ? "信任并保存" : "使用此证书") {
+                            confirmed = ConfirmedCertificate(pin: pin, target: target, saveImmediately: saveImmediately)
                             candidate = nil
-                            guard (try? pin.validate()) != nil else {
-                                problem = "证书不在有效期内，未保存。"
-                                return
-                            }
-                            if let saveImmediately { saveImmediately(pin.der) }
-                            else { certificate = pin.der }
                         }
                     }
                 }.padding(24).frame(width: certificate == nil ? 490 : 600)

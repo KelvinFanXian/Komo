@@ -60,7 +60,8 @@ Agent 可以先检查是否已注册 `komo`，接着按客户端的配置方式�
 
 1. 打开「连接许可」→ 对应 SQL Server 连接 →「编辑连接和凭据」→「SQL Server · TLS」→「从服务器获取」。
 2. 查看目标、证书主题、有效期和 SHA-256 指纹。在可信网络确认目标无误后点「信任并保存」。新连接或还有其他编辑时，点「使用此证书」后再保存草稿。取消不会更改原有信任。
-3. 后续按原读许可查询。换证时会停止读取，重新获取可对照新旧指纹。已匹配则显示一致。选择「更多」→「恢复系统验证」后保存即可移除固定证书。
+3. 保存后在对应连接上查看「服务器证书已保存并回读确认」，并检查「连接资料」的「只读 TLS」为「仅信任指定证书」。若看到「TLS 设置尚未保存」，请在编辑页点「保存」。显示「系统验证」表示当前连接没有固定证书，先核对连接代号及保存结果。
+4. 后续按原读许可查询。换证时会停止读取，重新获取可对照新旧指纹。已匹配则显示一致。选择「更多」→「恢复系统验证」后保存即可移除固定证书。
 
 **首次信任的边界**　取得证书只能说明对方出示了这张证书。首次连接若被冒充，直接信任可能固定错误的证书。目标或换证原因存疑时先取消，通过独立可信渠道核对指纹。已知证书也可从「更多」→「从文件导入…」选择单张 DER 或 PEM 服务器公钥证书，扩展名 .cer、.crt、.der 或 .pem。不要使用私钥、PFX、证书链或 CA 根证书。
 
@@ -281,7 +282,7 @@ codex mcp get komo
 | `missing_credential`、`credential_unavailable` | 确认连接已登记凭据，并确认 Komo 可以访问对应的本机钥匙串。 |
 | `postgres_driver_unavailable` | 安装 Homebrew 的 `libpq`，再重试。 |
 | `mysql_driver_unavailable`、`redis_driver_unavailable` | 安装对应的本机驱动并重启 Komo。 |
-| `certificate_untrusted`、`certificate_invalid`、`certificate_name_mismatch` | 核对证书链、主机名与有效期，参见[证书核对](#sql-server-证书核对)。 |
+| `certificate_untrusted`、`certificate_invalid`、`certificate_name_mismatch` | 核对证书链、主机名与有效期。名称不匹配时此次读取使用了系统验证，请检查「只读 TLS」。参见[证书核对](#sql-server-证书核对)。 |
 | `certificate_mismatch`、`certificate_expired`、`certificate_not_yet_valid` | 检查证书轮换、有效期和本机时间。 |
 | `certificate_unavailable`、`tls_handshake_failed` | 分别检查本机临时存储、服务器 TLS 配置及协议兼容性。 |
 | `dns_failed`、`connection_refused`、`network_failed` | 分别检查名称解析、监听状态和网络可达性。 |

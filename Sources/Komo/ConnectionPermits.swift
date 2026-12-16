@@ -495,6 +495,16 @@ struct PermitFile {
         return try decode(open(Data(contentsOf: file), key: keys.key()))
     }
 
+    func verifiedTLSRegistry(for expected: PermitConnection) throws -> PermitRegistry {
+        let saved = try load()
+        guard let connection = saved.connections.first(where: { $0.id == expected.id }),
+              connection.alias == expected.alias, connection.targetRevision == expected.targetRevision,
+              connection.target == expected.target, connection.serverCertificate == expected.serverCertificate else {
+            throw PermitStorageError.staleEdit
+        }
+        return saved
+    }
+
     func save(_ registry: PermitRegistry) throws -> PermitRegistry {
         guard registry.isValid else { throw PermitStorageError.invalidData }
         return try locked {

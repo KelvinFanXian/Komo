@@ -59,7 +59,7 @@ final class ReadCancellation: Sendable {
 struct SQLServerRead {
     static let guidance = [
         "certificate_untrusted": "证书链不受信任。在 Komo 编辑该连接，点「从服务器获取」并核对证书。",
-        "certificate_name_mismatch": "请核对服务器证书中的主机名与目标，勿关闭校验。",
+        "certificate_name_mismatch": "此次读取使用系统验证，主机名与证书不匹配。请在 Komo 展开对应连接核对「只读 TLS」。若已确认需要固定证书，请在可信网络获取并确认，保存后应显示「仅信任指定证书」。",
         "certificate_invalid": "证书校验失败。请管理员核对证书链、主机名及有效期。可在 Komo 编辑该连接，点「从服务器获取」核对证书。",
         "certificate_mismatch": "固定证书校验失败。在 Komo 点「从服务器获取」对照新旧指纹，确认是否换证前停止连接。",
         "certificate_expired": "固定的服务器证书已过期，请重新获取并核对新证书。",

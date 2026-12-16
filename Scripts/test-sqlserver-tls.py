@@ -12,14 +12,15 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKER = ROOT / ".build/app/Komo.app/Contents/Resources/SQLServer/KomoSql"
 
 
-def generate(directory, name):
+def generate(directory, name, *, wrong_name=False):
     cert = directory / (name + ".pem")
     key = directory / (name + ".key")
     config = directory / "fixture.cnf"
+    san = 'DNS:fixture.invalid' if wrong_name else 'IP:127.0.0.1'
     config.write_text("[req]\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\n[ext]\n"
-                      "subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n")
+                      f"subjectAltName={san}\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n")
     subprocess.run(["/usr/bin/openssl", "req", "-new", "-x509", "-nodes", "-days", "1",
-                    "-config", config, "-newkey", "rsa:2048", "-subj", "/CN=127.0.0.1",
+                    "-config", config, "-newkey", "rsa:2048", "-subj", "/CN=fixture.invalid" if wrong_name else "/CN=127.0.0.1",
                     "-keyout", key, "-out", cert], check=True, capture_output=True)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.maximum_version = ssl.TLSVersion.TLSv1_2
@@ -70,7 +71,7 @@ def handshake(conn, context, preview=False, fragmented=False):
         return False
 
 
-def check(context, pin, accepted):
+def check(context, pin, accepted, *, rejection=None):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.settimeout(7)
@@ -94,7 +95,7 @@ def check(context, pin, accepted):
             assert proceeded == accepted, (proceeded, result)
             if not accepted:
                 expected = {"certificate_mismatch"} if pin else {"certificate_untrusted", "certificate_invalid"}
-                assert result["decision"] in expected, result
+                assert result["decision"] in ({rejection} if rejection else expected), result
             print("TLS accepted" if proceeded else result["decision"])
 
 
@@ -137,3 +138,7 @@ with tempfile.TemporaryDirectory() as temp:
     check(context, first, True)
     check(changed, first, False)
     check(changed, replacement, True)
+    other_name, exact = generate(Path(temp), "other-name", wrong_name=True)
+    check(other_name, None, False, rejection="certificate_name_mismatch")
+    check(other_name, exact, True)
+    check(other_name, first, False, rejection="certificate_mismatch")

@@ -100,6 +100,35 @@ final class SQLServerReadTests: XCTestCase {
         }
     }
 
+    func testConfirmationAndSecondEditorSaveKeepSamePin() throws {
+        let original = registry.connections[0]
+        var draft = original
+        let cert = try fixtureCertificate()
+        // Simulate confirmation followed by the outer editor's Save button.
+        let confirmation = ConfirmedCertificate(pin: cert, target: original.target, saveImmediately: true)
+        try confirmation.apply(to: &draft)
+        registry.connections[0] = draft
+        registry = try file.save(registry)
+        XCTAssertEqual(try file.verifiedTLSRegistry(for: draft).connections[0].serverCertificate, cert.der)
+        XCTAssertThrowsError(try file.verifiedTLSRegistry(for: original))
+        draft.displayName = "fixture"
+        registry.connections[0] = draft
+        registry = try file.save(registry)
+        let reopened = try file.load().connections[0]
+        XCTAssertEqual(reopened.serverCertificate, cert.der)
+        XCTAssertEqual(reopened.credentialID, original.credentialID)
+        XCTAssertEqual(reopened.targetRevision, original.targetRevision)
+    }
+
+    func testConfirmationCannotFollowChangedTarget() throws {
+        var draft = registry.connections[0]
+        let confirmation = ConfirmedCertificate(pin: try fixtureCertificate(), target: draft.target, saveImmediately: true)
+        draft.target.address = "another.invalid"
+        XCTAssertThrowsError(try confirmation.apply(to: &draft))
+        XCTAssertNil(draft.serverCertificate)
+        XCTAssertThrowsError(try file.verifiedTLSRegistry(for: draft))
+    }
+
     func testPinIsPerTargetAndChangesStopInFlightRead() throws {
         let original = registry.connections[0]
         XCTAssertNil(original.serverCertificate)

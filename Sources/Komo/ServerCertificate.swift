@@ -2,6 +2,21 @@ import CryptoKit
 import Foundation
 import Security
 
+/// Staged only by the explicit confirmation button, then consumed after the sheet closes.
+struct ConfirmedCertificate {
+    let pin: ServerCertificate
+    let target: ConnectionTarget
+    let saveImmediately: Bool
+
+    func apply(to draft: inout PermitConnection) throws {
+        guard target.kind == .sqlServer, target == draft.target, target.isComplete else {
+            throw DatabaseReadError("target_changed")
+        }
+        try pin.validate()
+        draft.serverCertificate = pin.der
+    }
+}
+
 /// Only a single public leaf certificate can be selected. Never import a key or change system trust.
 struct ServerCertificate {
     static let derLimit = 32_768
