@@ -8,6 +8,21 @@ private enum ServiceRequest: Codable {
     case probe(connection: String, purpose: String)
     case mutation(MutationRequest)
     case databaseRead(connection: String, purpose: String, sql: String)
+
+    var diagnosticAction: DiagnosticAction {
+        switch self {
+        case .check: .permitCheck
+        case .program(let request): request.command == nil ? .programCheck : .programRun
+        case .probe: .databaseProbe
+        case .mutation(let input): input.operation == .write ? .databaseWrite : .databaseDDL
+        case .databaseRead: .databaseRead
+        }
+    }
+
+    func diagnosticHint(decision: String) -> DiagnosticHint? {
+        guard decision != "allowed", case .mutation(let input) = self else { return nil }
+        return DiagnosticHint.classify(input.sql)
+    }
 }
 
 struct PermitServiceClient {
@@ -113,7 +128,7 @@ final class PermitService {
          },
          read: @escaping @Sendable (String, String, String) throws -> [String: Any] = {
              try DatabaseRead().run(connection: $0, purpose: $1, sql: $2)
-         }) throws {
+         }, diagnostics: DiagnosticLog = .local) throws {
         guard mkdir(directory, 0o700) == 0 || errno == EEXIST else { throw IPC.unavailable }
         try IPC.validate(directory)
         let lock = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -149,6 +164,8 @@ final class PermitService {
                     try IPC.configure(peer, timeout: 3)
                     try IPC.verifyPeer(peer)
                     let request = try JSONDecoder().decode(ServiceRequest.self, from: IPC.read(peer, limit: IPC.requestLimit))
+                    let startedAt = Date()
+                    let startedUptime = ProcessInfo.processInfo.systemUptime
                     let reply: [String: Any]
                     do {
                         switch request {
@@ -168,6 +185,12 @@ final class PermitService {
                     } catch {
                         reply = ["decision": "query_failed"]
                     }
+                    let decision = reply["decision"] as? String ?? "other_error"
+                    let duration = Int((ProcessInfo.processInfo.systemUptime - startedUptime) * 1_000)
+                    try? diagnostics.record(DiagnosticEntry(
+                        time: startedAt, action: request.diagnosticAction, decision: decision,
+                        durationMilliseconds: duration, hint: request.diagnosticHint(decision: decision)
+                    ))
                     try IPC.write(JSONSerialization.data(withJSONObject: reply), to: peer, limit: IPC.replyLimit)
                 } catch {
                     // Closing the socket without a reply always fails closed. Never log request data.

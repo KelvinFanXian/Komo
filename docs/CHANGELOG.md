@@ -2,6 +2,12 @@
 
 维护人：范显
 
+## 0.4.1 批量同步语法与诊断日志
+
+- 支持多行 `INSERT ... ON CONFLICT DO UPDATE SET` 中的 `EXCLUDED` 赋值和 `目标表.列 = EXCLUDED.列` 条件保护。
+- `database_ddl` 支持单条 `ALTER SEQUENCE ... RESTART WITH 正整数`。调整前需自行核对目标值，避免序列回退。
+- 连接许可页面增加本机诊断日志，记录操作、结果代码、耗时和固定语法分类；不保存 SQL、连接资料、凭据或结果。日志不代替 `commit_unknown` 后的回读确认。
+
 ## 0.4.0 PostgreSQL 写入和 DDL
 
 - 增加 `database_write` 与 `database_ddl`，沿用独立的写和 DDL 许可。支持多行插入、冲突更新、带条件的更新和删除，以及常用表、索引变更。

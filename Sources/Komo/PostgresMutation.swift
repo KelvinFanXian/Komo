@@ -56,7 +56,7 @@ struct PostgresMutation {
                     result.append(String(decoding: bytes[start..<i], as: UTF8.self).uppercased())
                 } else if digit(c) {
                     while i < bytes.count && digit(bytes[i]) { i += 1 }
-                    result.append("#")
+                    result.append("#" + String(decoding: bytes[start..<i], as: UTF8.self))
                 } else {
                     guard "(),.;=<>!+-".utf8.contains(c) else { throw invalid }
                     if i < bytes.count {
@@ -71,13 +71,18 @@ struct PostgresMutation {
         }
 
         mutating func take(_ token: String) -> Bool {
-            guard !done, next == token else { return false }
+            guard !done, (token == "#" ? next.hasPrefix("#") : next == token) else { return false }
             index += 1
             return true
         }
 
         private mutating func require(_ token: String) throws {
             guard take(token) else { throw invalid }
+        }
+
+        private mutating func positiveInteger() throws {
+            guard next.hasPrefix("#"), next.dropFirst().contains(where: { $0 != "0" }) else { throw invalid }
+            index += 1
         }
 
         private mutating func name() throws {
@@ -142,6 +147,7 @@ struct PostgresMutation {
             if take("INSERT") {
                 try require("INTO")
                 try qualifiedName()
+                let targetTable = tokens[index - 1]
                 if next == "(" { try names() }
                 try require("VALUES")
                 repeat {
@@ -154,7 +160,11 @@ struct PostgresMutation {
                     if next == "(" { try names() }
                     else if take("ON") { try require("CONSTRAINT"); try name() }
                     try require("DO")
-                    if !take("NOTHING") { try require("UPDATE"); try assignments(excluded: true) }
+                    if !take("NOTHING") {
+                        try require("UPDATE")
+                        try assignments(excluded: true)
+                        if take("WHERE") { try conflictGuard(targetTable: targetTable) }
+                    }
                 }
             } else {
                 if take("UPDATE") { try qualifiedName(); try assignments() }
@@ -164,6 +174,21 @@ struct PostgresMutation {
                 try predicate()
             }
             return command
+        }
+
+        // Keep the guard tied to the INSERT target and the proposed row. General
+        // UPDATE predicates remain restricted to literal comparisons.
+        private mutating func conflictGuard(targetTable: String) throws {
+            guard targetTable != "\"" else { throw invalid }
+            repeat {
+                try require(targetTable)
+                try require(".")
+                try name()
+                try require("=")
+                try require("EXCLUDED")
+                try require(".")
+                try name()
+            } while take("AND")
         }
 
         private mutating func columnType() throws {
@@ -247,6 +272,13 @@ struct PostgresMutation {
                 return "CREATE INDEX"
             }
             if take("ALTER") {
+                if take("SEQUENCE") {
+                    try qualifiedName()
+                    try require("RESTART")
+                    try require("WITH")
+                    try positiveInteger()
+                    return "ALTER SEQUENCE"
+                }
                 try require("TABLE"); try ifExists(); try qualifiedName()
                 repeat { try alteration() } while take(",")
                 return "ALTER TABLE"

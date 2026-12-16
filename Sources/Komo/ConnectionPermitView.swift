@@ -168,6 +168,7 @@ struct ConnectionPermitView: View {
     @State private var editor: Editor?
     @State private var testingGrant: UUID?
     @State private var probeMessage: String?
+    @State private var showDiagnostics = false
     @State private var pendingDelete: PermitConnection?
     @State private var pendingRevoke: RevokeRequest?
     @State private var errorMessage: String?
@@ -220,6 +221,9 @@ struct ConnectionPermitView: View {
                 }
             }
         }
+        .sheet(isPresented: $showDiagnostics) {
+            DiagnosticLogView()
+        }
         .alert("测试连接", isPresented: Binding(
             get: { probeMessage != nil },
             set: { if !$0 { probeMessage = nil } }
@@ -270,6 +274,8 @@ struct ConnectionPermitView: View {
             TextField("搜索连接、数据库或类型", text: $search)
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 220)
+            Button("诊断日志", systemImage: "list.bullet.rectangle") { showDiagnostics = true }
+                .help("查看本机数据库操作与拒绝原因")
             Button(registry.allPaused ? "取消全局暂停" : "暂停全部许可",
                    systemImage: registry.allPaused ? "play.fill" : "pause.fill") {
                 updateRegistry { $0.setAllPaused(!$0.allPaused) }

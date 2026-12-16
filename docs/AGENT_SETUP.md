@@ -37,8 +37,8 @@ Agent 可以先检查是否已注册 `komo`，接着按客户端的配置方式�
 
 | 工具 | 支持范围 |
 | --- | --- |
-| `database_write` | `INSERT ... VALUES` 支持多行和 `ON CONFLICT`，`UPDATE` 和 `DELETE` 必须带 `WHERE`。支持常量赋值、简单比较、`IN`、`IS NULL` 等条件。 |
-| `database_ddl` | 常见的建表、改表、删表、创建或删除索引，以及表、列和索引注释。 |
+| `database_write` | `INSERT ... VALUES` 支持多行；`ON CONFLICT DO UPDATE SET` 支持 `EXCLUDED.列名` 赋值，以及由 `AND` 连接的 `目标表.列名 = EXCLUDED.列名` 条件。`UPDATE` 和 `DELETE` 必须带 `WHERE`。支持常量赋值、简单比较、`IN`、`IS NULL` 等条件。 |
+| `database_ddl` | 常见的建表、改表、删表、创建或删除索引、表／列／索引注释，以及 `ALTER SEQUENCE 名称 RESTART WITH 正整数`。 |
 
 以下是两个独立的工具参数示例。写入前先明确修改范围，能预知影响行数时传入 `expectedRows`，不符即回滚。
 
@@ -54,9 +54,20 @@ Agent 可以先检查是否已注册 `komo`，接着按客户端的配置方式�
 {"connection":"demo-pg","purpose":"check","sql":"CREATE INDEX items_label_idx ON items (label)"}
 ```
 
+批量同步时可在一条语句中写多组 `VALUES`，并给冲突更新添加字段一致性保护。例如：
+
+```sql
+INSERT INTO items (id, code, label) VALUES (1, 'A', '新名称')
+ON CONFLICT (id) DO UPDATE SET label = EXCLUDED.label
+WHERE items.code = EXCLUDED.code
+```
+
+序列调整使用单独的 DDL 调用，例如 `ALTER SEQUENCE public.items_id_seq RESTART WITH 1001`。Komo 检查目标值为正整数，不自动判断是否只向上调整；调用前应先核对当前序列状态和表中最大 ID，避免回退发号。
+
 - 每次调用限单条 SQL，UTF-8 最多 96 KiB，整条 MCP 消息最多 128 KiB。语句超时 5 秒，锁等待上限 2 秒。分批调用各自提交，后续失败不会撤回先前已提交的批次。
 - 采用限定语法。不接收文件、多语句、SQL 注释、子查询、`WITH`、`INSERT ... SELECT`、`RETURNING`、`DO`、存储过程、事务命令、`TRUNCATE` 或 `CASCADE`。需要复合操作时先评估事务边界，不要自动拆分。
 - Komo 执行前和提交前复核目标与许可。只有 `committed: true` 表示提交成功。写入回执的 `affectedRows` 是数据库报告的直接影响行数，不含触发器等间接变更。按需使用独立读许可对账。
+- `commit_unknown` 仍表示提交结果无法确定；不要重试，先通过独立读许可回读核对。连接许可页面的「诊断日志」可查看时间、操作、结果代码、耗时和固定语法分类。日志不记录 SQL、连接代号、口令、地址、账号、凭据或查询结果，最多保留 300 条；它不能充当提交回执。
 - 使用最小权限数据库账号。Komo 无法推断已有触发器、规则或默认值的所有副作用。事务回滚也不保证撤回序列递增和数据库外的副作用。回执不返回业务行、SQL、数据库原始错误或凭据。
 
 ### 本机免密 Redis

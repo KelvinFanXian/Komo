@@ -80,6 +80,8 @@ Java 进程从仓库外启动时，Komo 还会按 `-jar` 指向的文件定位�
 
 Codex 和其他支持本机 STDIO MCP 的 Agent 可分别调用 `database_read`、`database_write`、`database_ddl`。PostgreSQL 三种操作独立授权，写入与 DDL 每次提交一条语句，详见[支持的 SQL 和提交回执](docs/AGENT_SETUP.md#postgresql-写入与-ddl)。数据库授权详情可以复制包含连接代号、操作和口令的 JSON，供本机 `permit check` 判断读、写或 DDL 许可。MySQL 和 Redis 可用 `database_probe` 按读许可试连。
 
+批量同步支持带 `EXCLUDED` 字段赋值和目标表字段一致性条件的 `ON CONFLICT DO UPDATE`，以及单独的 `ALTER SEQUENCE ... RESTART WITH`。连接许可页面可打开诊断日志查看操作结果与固定语法分类；遇到 `commit_unknown` 仍需按读许可回读确认。
+
 参见 [配置本机 Agent](docs/AGENT_SETUP.md)，按步骤完成注册、编写 Agent 规则、执行第一次查询并验证暂停。
 
 ## 构建

@@ -36,6 +36,7 @@ final class DatabaseMutationTests: XCTestCase {
     func testSingleStatementGrammarAndDistinctOperations() throws {
         let writes = [
             "INSERT INTO public.items(id, label) VALUES (1, 'A; B'), (2, 'it''s ok') ON CONFLICT (id) DO UPDATE SET label=EXCLUDED.label;",
+            "INSERT INTO items(id, code, label) VALUES (1, 'A', 'new') ON CONFLICT (id) DO UPDATE SET label=EXCLUDED.label WHERE items.code=EXCLUDED.code",
             "INSERT INTO items VALUES (1, NULL, true, -8.25, NOW()) ON CONFLICT DO NOTHING",
             "update items set label='修改', price=1.25 where id in (1,2) AND (flag IS NULL OR id>=3)",
             "DELETE FROM \"items\" WHERE id = 12;"
@@ -45,7 +46,8 @@ final class DatabaseMutationTests: XCTestCase {
             "ALTER TABLE items ADD COLUMN IF NOT EXISTS flag boolean DEFAULT false, ALTER COLUMN label TYPE text",
             "CREATE UNIQUE INDEX items_key ON public.items (id, label)",
             "DROP INDEX IF EXISTS public.items_key", "ALTER TABLE items DROP COLUMN flag",
-            "DROP TABLE IF EXISTS items", "COMMENT ON COLUMN public.items.label IS '说明'"
+            "DROP TABLE IF EXISTS items", "COMMENT ON COLUMN public.items.label IS '说明'",
+            "ALTER SEQUENCE public.items_id_seq RESTART WITH 1001"
         ]
         for sql in writes + changes {
             let write = writes.contains(sql)
@@ -61,6 +63,10 @@ final class DatabaseMutationTests: XCTestCase {
                     "INSERT INTO t VALUES ('a') -- comment", "DELETE FROM t WHERE id=1\0", "DROP TABLE t CASCADE",
                     "DROP TABLE t; DROP TABLE s", "CREATE TABLE t(x int DEFAULT f())", "ALTER ROLE u LOGIN",
                     "DO $$ BEGIN END $$", "UPDATE t SET x=1 WHERE id=1 /* */", "INSERT INTO t VALUES ('unclosed)",
+                    "INSERT INTO items(id) VALUES (1) ON CONFLICT (id) DO UPDATE SET id=EXCLUDED.id WHERE id=id",
+                    "INSERT INTO items(id) VALUES (1) ON CONFLICT (id) DO UPDATE SET id=EXCLUDED.id WHERE other.id=EXCLUDED.id",
+                    "ALTER SEQUENCE items_id_seq RESTART WITH -1", "ALTER SEQUENCE items_id_seq RESTART WITH 0",
+                    "ALTER SEQUENCE items_id_seq OWNED BY items.id",
                     String(repeating: "x", count: 98_305)] {
             for op in [PermitOperation.write, .ddl] {
                 XCTAssertThrowsError(try PostgresMutation(sql: sql, operation: op))
