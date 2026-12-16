@@ -48,6 +48,7 @@ struct DiagnosticLogView: View {
                             .foregroundStyle(.secondary)
                     }
                     .font(.caption)
+                    .help(entry.summary)
                     .textSelection(.enabled)
                 }
             }

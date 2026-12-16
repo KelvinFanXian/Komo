@@ -19,6 +19,19 @@ iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
 cp .build/release/Komo "$APP_DIR/Contents/MacOS/Komo"
 cp Resources/Info.plist "$APP_DIR/Contents/Info.plist"
 cp docs/AGENT_SETUP.md "$APP_DIR/Contents/Resources/AGENT_SETUP.md"
+DOTNET_BIN="dotnet"
+if [[ -x "$PROJECT_DIR/.build/dotnet/dotnet" ]]; then
+    DOTNET_BIN="$PROJECT_DIR/.build/dotnet/dotnet"
+fi
+case "$(uname -m)" in
+    arm64) RID=osx-arm64 ;;
+    x86_64) RID=osx-x64 ;;
+    *) exit 1 ;;
+esac
+export DOTNET_CLI_TELEMETRY_OPTOUT=1
+"$DOTNET_BIN" restore SQLServer/KomoSql.csproj --locked-mode
+"$DOTNET_BIN" publish SQLServer/KomoSql.csproj --no-restore -c Release -r "$RID" --self-contained true \
+    -o "$APP_DIR/Contents/Resources/SQLServer"
 codesign --force --deep --sign - "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 echo "$APP_DIR"

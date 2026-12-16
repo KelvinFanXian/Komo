@@ -8,6 +8,7 @@ private enum ServiceRequest: Codable {
     case probe(connection: String, purpose: String)
     case mutation(MutationRequest)
     case databaseRead(connection: String, purpose: String, sql: String)
+    case readPage(ReadRequest)
 
     var diagnosticAction: DiagnosticAction {
         switch self {
@@ -15,7 +16,7 @@ private enum ServiceRequest: Codable {
         case .program(let request): request.command == nil ? .programCheck : .programRun
         case .probe: .databaseProbe
         case .mutation(let input): input.operation == .write ? .databaseWrite : .databaseDDL
-        case .databaseRead: .databaseRead
+        case .databaseRead, .readPage: .databaseRead
         }
     }
 
@@ -34,8 +35,12 @@ struct PermitServiceClient {
         return decision
     }
 
-    func databaseRead(connection: String, purpose: String, sql: String) throws -> [String: Any] {
-        let reply = try send(.databaseRead(connection: connection, purpose: purpose, sql: sql))
+    func databaseRead(_ input: ReadRequest) throws -> [String: Any] {
+        try databaseRead(input, cancellation: ReadCancellation())
+    }
+
+    func databaseRead(_ input: ReadRequest, cancellation: ReadCancellation) throws -> [String: Any] {
+        let reply = try send(.readPage(input), cancellation: cancellation)
         guard let code = reply["decision"] as? String else { throw IPC.unavailable }
         guard code == PermitDecision.allowed.rawValue else { throw DatabaseReadError(code) }
         return reply
@@ -80,21 +85,26 @@ struct PermitServiceClient {
         return ["decision": code, "count": count]
     }
 
-    private func send(_ request: ServiceRequest) throws -> [String: Any] {
+    private func send(_ request: ServiceRequest, cancellation: ReadCancellation? = nil) throws -> [String: Any] {
         var mutationSent = false
         do {
             try IPC.validate(directory)
             let fd = try IPC.socket()
-            defer { close(fd) }
+            defer { cancellation?.detach(); close(fd) }
             try IPC.configure(fd, timeout: 30)
             try IPC.address(directory) { Darwin.connect(fd, $0, $1) }
             try IPC.verifyPeer(fd)
             try IPC.write(JSONEncoder().encode(request), to: fd, limit: IPC.requestLimit)
             if case .mutation = request { mutationSent = true }
-            guard shutdown(fd, SHUT_WR) == 0,
-                  let reply = try JSONSerialization.jsonObject(with: IPC.read(fd, limit: IPC.replyLimit))
+            if let cancellation {
+                try IPC.write(Data([10]), to: fd, limit: 1)
+                try cancellation.attach(fd)
+            } else if shutdown(fd, SHUT_WR) != 0 { throw IPC.unavailable }
+            guard let reply = try JSONSerialization.jsonObject(with: IPC.read(fd, limit: IPC.replyLimit))
                     as? [String: Any] else { throw IPC.unavailable }
             return reply
+        } catch let error as DatabaseReadError where error.code == "query_cancelled" {
+            throw error
         } catch {
             if mutationSent { throw DatabaseReadError("commit_unknown") }
             throw IPC.unavailable
@@ -126,8 +136,8 @@ final class PermitService {
          mutate: @escaping @Sendable (MutationRequest) throws -> [String: Any] = {
              try DatabaseRead().mutate($0)
          },
-         read: @escaping @Sendable (String, String, String) throws -> [String: Any] = {
-             try DatabaseRead().run(connection: $0, purpose: $1, sql: $2)
+         read: @escaping @Sendable (ReadRequest, () -> Bool) throws -> [String: Any] = {
+             try DatabaseRead().run($0, cancelled: $1)
          }, diagnostics: DiagnosticLog = .local) throws {
         guard mkdir(directory, 0o700) == 0 || errno == EEXIST else { throw IPC.unavailable }
         try IPC.validate(directory)
@@ -163,7 +173,7 @@ final class PermitService {
                 do {
                     try IPC.configure(peer, timeout: 3)
                     try IPC.verifyPeer(peer)
-                    let request = try JSONDecoder().decode(ServiceRequest.self, from: IPC.read(peer, limit: IPC.requestLimit))
+                    let request = try JSONDecoder().decode(ServiceRequest.self, from: IPC.read(peer, limit: IPC.requestLimit, framed: true))
                     let startedAt = Date()
                     let startedUptime = ProcessInfo.processInfo.systemUptime
                     let reply: [String: Any]
@@ -178,7 +188,12 @@ final class PermitService {
                         case .mutation(let input):
                             reply = try mutate(input)
                         case .databaseRead(let alias, let purpose, let sql):
-                            reply = try read(alias, purpose, sql)
+                            reply = try read(ReadRequest(["connection": alias, "purpose": purpose, "sql": sql]), { false })
+                        case .readPage(let input):
+                            reply = try read(input) {
+                                var watcher = pollfd(fd: peer, events: Int16(POLLIN), revents: 0)
+                                return poll(&watcher, 1, 0) > 0
+                            }
                         }
                     } catch let error as DatabaseReadError {
                         reply = ["decision": error.code]
@@ -186,12 +201,17 @@ final class PermitService {
                         reply = ["decision": "query_failed"]
                     }
                     let decision = reply["decision"] as? String ?? "other_error"
+                    let payload = try JSONSerialization.data(withJSONObject: reply)
+                    var trace: UUID?
+                    if case .readPage(let input) = request { trace = input.id }
                     let duration = Int((ProcessInfo.processInfo.systemUptime - startedUptime) * 1_000)
                     try? diagnostics.record(DiagnosticEntry(
                         time: startedAt, action: request.diagnosticAction, decision: decision,
-                        durationMilliseconds: duration, hint: request.diagnosticHint(decision: decision)
+                        durationMilliseconds: duration, hint: request.diagnosticHint(decision: decision),
+                        requestID: trace, returnedRows: reply["returnedRows"] as? Int,
+                        responseBytes: trace == nil ? nil : payload.count, truncated: reply["truncated"] as? Bool
                     ))
-                    try IPC.write(JSONSerialization.data(withJSONObject: reply), to: peer, limit: IPC.replyLimit)
+                    try IPC.write(payload, to: peer, limit: IPC.replyLimit)
                 } catch {
                     // Closing the socket without a reply always fails closed. Never log request data.
                 }
@@ -268,7 +288,7 @@ private enum IPC {
                 .resolvingSymlinksInPath() == executable.resolvingSymlinksInPath() else { throw unavailable }
     }
 
-    static func read(_ fd: Int32, limit: Int) throws -> Data {
+    static func read(_ fd: Int32, limit: Int, framed: Bool = false) throws -> Data {
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 8192)
         while true {
@@ -277,6 +297,7 @@ private enum IPC {
             if count < 0 && errno == EINTR { continue }
             guard count > 0, data.count + count <= limit else { throw unavailable }
             data.append(contentsOf: buffer.prefix(count))
+            if framed && data.last == 10 { return data }
         }
     }
 

@@ -64,8 +64,8 @@ final class PermitServiceTests: XCTestCase {
         }
         XCTAssertEqual(try call("check")["decision"] as? String, "service_unavailable")
         do {
-            let service = try PermitService(directory: directory, read: { alias, purpose, sql in
-                guard alias == "sample", purpose == "check", sql == "SELECT 1" else {
+            let service = try PermitService(directory: directory, read: { request, _ in
+                guard request.connection == "sample", request.purpose == "check", request.sql == "SELECT 1" else {
                     throw DatabaseReadError("no_valid_grant")
                 }
                 return ["decision": "allowed", "rows": [["1"]]]

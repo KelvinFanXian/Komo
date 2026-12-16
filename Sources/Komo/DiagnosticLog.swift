@@ -74,10 +74,17 @@ struct DiagnosticEntry: Codable, Identifiable, Sendable {
     let decision: String
     let durationMilliseconds: Int
     let hint: DiagnosticHint?
+    let returnedRows: Int?
+    let responseBytes: Int?
+    let truncated: Bool?
 
     init(time: Date = .now, action: DiagnosticAction, decision: String,
-         durationMilliseconds: Int, hint: DiagnosticHint? = nil) {
-        id = UUID()
+         durationMilliseconds: Int, hint: DiagnosticHint? = nil, requestID: UUID? = nil,
+         returnedRows: Int? = nil, responseBytes: Int? = nil, truncated: Bool? = nil) {
+        id = requestID ?? UUID()
+        self.returnedRows = returnedRows
+        self.responseBytes = responseBytes
+        self.truncated = truncated
         self.time = time
         self.action = action
         self.decision = Self.safeDecision(decision)
@@ -93,7 +100,11 @@ struct DiagnosticEntry: Codable, Identifiable, Sendable {
         "database_connection_failed", "database_query_failed", "postgres_driver_unavailable",
         "session_mismatch", "target_changed", "command_mismatch", "row_count_mismatch",
         "commit_failed", "commit_unknown", "launch_failed", "launch_not_confirmed",
-        "invalid_target_config", "query_failed", "other_error"
+        "invalid_target_config", "query_failed", "other_error", "invalid_parameters",
+        "sqlserver_driver_unavailable", "unsupported_type", "read_scope_denied", "unsafe_permissions",
+        "query_timeout", "connection_timeout", "query_cancelled", "lock_timeout", "deadlock",
+        "connection_lost", "cell_too_large", "row_too_large", "response_too_large", "unexpected_result",
+        "authentication_failed", "object_unavailable", "database_denied"
     ]
 
     private static func safeDecision(_ value: String) -> String {
@@ -103,7 +114,10 @@ struct DiagnosticEntry: Codable, Identifiable, Sendable {
     var summary: String {
         let timestamp = time.formatted(date: .abbreviated, time: .standard)
         let syntax = hint.map { " · \($0.label)" } ?? ""
+        let stats = returnedRows.map { " · \($0) 行 · \(responseBytes ?? 0) B" } ?? ""
+        let trace = action == .databaseRead ? " · \(id.uuidString)" : ""
         return "\(timestamp) · \(action.label) · \(decision)\(syntax) · \(durationMilliseconds) ms"
+            + stats + (truncated == true ? " · 已截断" : "") + trace
     }
 }
 

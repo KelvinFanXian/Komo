@@ -313,7 +313,7 @@ final class ProgramLaunchTests: XCTestCase {
             if request.command == nil { return ["decision":"allowed", "count":2] }
             return ["decision":"allowed","pid":1234,"stdout":"hidden","env":["PASS":"hidden"]]
         }, probe: { _, purpose in ["decision": "allowed", "connected": purpose == "check"] },
-            read: { _, purpose, _ in ["decision":purpose == "check" ? "allowed" : "no_valid_grant"] })
+            read: { request, _ in ["decision":request.purpose == "check" ? "allowed" : "no_valid_grant"] })
         defer { withExtendedLifetime(service) {} }
         XCTAssertEqual(Set(try call("program_run", args).keys), ["decision", "pid"])
         XCTAssertEqual(try call("program_check", args)["decision"] as? String, "invalid_request")

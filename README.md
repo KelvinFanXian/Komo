@@ -62,7 +62,7 @@ Java 进程从仓库外启动时，Komo 还会按 `-jar` 指向的文件定位�
 | 类型 | 目标 | 可授权 | 已接入的直接操作 |
 | --- | --- | --- | --- |
 | PostgreSQL | 数据库名 | 读、写、DDL | 只读查询、单条写入、常用表和索引变更 |
-| SQL Server | 数据库名 | 读、写、DDL | 许可检查 |
+| SQL Server | 数据库名 | 读、写、DDL | [只读查询、结构发现、参数绑定、稳定键分页](docs/AGENT_SETUP.md#sql-server-只读查询) |
 | MySQL | 数据库名 | 读、写、DDL | 许可检查、试连 |
 | 受管 Redis | 库编号，默认 `0` | 读、写 | 许可检查、试连 |
 
@@ -86,10 +86,11 @@ Codex 和其他支持本机 STDIO MCP 的 Agent 可分别调用 `database_read`�
 
 ## 构建
 
-需要 macOS 15+ 与 Xcode 27 或兼容的 Swift 6.2+ 工具链。
+需要 macOS 15+ 与 Xcode 27 或兼容的 Swift 6.2+ 工具链。构建者需准备 .NET 10 SDK，放在 PATH 或项目的 `.build/dotnet` 下。首次构建从 NuGet 还原锁定的依赖。安装包内含 SQL Server 组件和运行时，使用者无需另装驱动或 SDK。
 
 ```bash
 swift test --disable-sandbox
+dotnet run --project Tests/SQLServer
 ./Scripts/build-app.sh
 open .build/app/Komo.app
 ```

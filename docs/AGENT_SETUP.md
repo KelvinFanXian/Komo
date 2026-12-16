@@ -31,6 +31,29 @@ Agent 可以先检查是否已注册 `komo`，接着按客户端的配置方式�
 
 「口令」是 Komo 用来匹配授权的值，对应请求字段 `purpose`。数据库密码只在「本机钥匙串」处输入。连接地址、账号和凭据留在本机。
 
+### SQL Server 只读查询
+
+从 0.5.0 起，在「连接许可」登记 SQL Server，选择数据库读并给专用的只读登录名授权。主机名需要匹配可信服务器证书，使用固定 TCP 端口，默认 1433。驱动和运行时随应用提供。目标为 SQL Server 2016 及以上版本，数据库兼容级别至少 130，权限检查使用 `OPENJSON`。不会修改数据库设置。首次升级后若工具参数仍是旧版，重新加载 MCP 工具列表。
+
+`database_read` 仍接受原来的三个字段。以下示例使用可选参数，命令行入口 `Komo database read` 从标准输入接收同一 JSON，只转发给桌面应用。
+
+```json
+{
+  "connection": "demo-sqlserver",
+  "purpose": "check",
+  "sql": "SELECT [id], [code] FROM [dbo].[items] WHERE [id] > @after ORDER BY [id]",
+  "parameters": [{"name":"after","type":"bigint","value":"10000"}]
+}
+```
+
+- SQL 最多 16 KiB。最多绑定 64 个参数，名称省略 `@`，值为文本或 JSON null。类型可用 bigint、int、decimal、bit（0 或 1）、nvarchar（最多 4000 个 UTF-16 单元）、date、datetime2、datetimeoffset。日期用 ISO 8601，日期时间用 T 分隔，偏移写作 +08:00。参数须与 SQL 一一对应。PostgreSQL 沿用原调用。
+- 使用实际大小写的 `dbo.表名` 和显式字段。结构查询可用 `INFORMATION_SCHEMA` 下的 TABLES、COLUMNS、TABLE_CONSTRAINTS、KEY_COLUMN_USAGE 和 REFERENTIAL_CONSTRAINTS。主键和唯一约束按约束目录、架构、名称关联键列，按 ORDINAL_POSITION 排序。独立唯一索引不在约束视图内。
+- 支持 TOP、筛选、排序、INNER/LEFT JOIN、子查询、非递归 CTE、UNION ALL、GROUP BY、HAVING、COUNT_BIG、SUM、ROW_NUMBER、CASE、CAST/CONVERT 等常用表达式。拒绝多语句、注释、通配投影、存储过程、写入、锁提示、跨库、外部表、用户视图、同义词、计算列及自定义函数。凭据、联系方式等字段名在条件、表达式和排序中也受限。名称过滤不能识别业务自定义的隐含敏感字段，须在库端只授予所需表和列的 SELECT。
+- 每次连接使用 TLS 并验证证书、目标库和登录身份。拒绝检测到可修改数据或执行用户模块的账号。每页独立检查许可，发起连接和执行查询前、返回结果前复核。连接和单条命令各限 5 秒，锁等待 2 秒，组件总时限 18 秒。MCP 可发送 `notifications/cancelled` 取消读取。超时、取消或断连后停止，保留上一页边界。
+- 每页最多 100 行、128 列，按完整行计算约 32 KiB JSON 预算。单元格上限 4096 个 UTF-16 单元，二进制最多 2048 字节并按十六进制返回。值为文本或 null，保留空串、空格、长整数和小数精度，时间保留原小数位和偏移。返回 columns、columnTypes、rows、returnedRows、truncated、truncationReason、requestId、readAt 和 consistency。
+- 优先省略 TOP，由 Komo 多探一行。truncated 为 true 时，按最后一条完整行的唯一键续查，原因可为 rows、bytes 或 cell。单行无法容纳时返回 row_too_large 或 cell_too_large，缩小字段范围。自行指定 TOP 时，即使未截断也要继续翻页至空集。复合键可用 `WHERE dt > @time OR (dt = @time AND id > @id) ORDER BY dt,id`，结束后核对同范围总数、唯一键和缺失项。
+- 每次请求使用 READ COMMITTED。不同请求不共享快照，读写并发时不能保证跨页、跨表一致。正式切换应使用停写窗口或另行验证的快照。不要以 NOLOCK 绕过锁等待。
+
 ### PostgreSQL 写入与 DDL
 
 在盾牌菜单按需授予写或 DDL。已有同类授权继续有效，无须重复登记。Agent 按用户要求生成业务 SQL，Komo 在本机检查语句、核对许可、读取凭据并执行。读、写、DDL 和程序运行分别授权。
@@ -172,7 +195,7 @@ codex mcp get komo
 - 程序仅使用上述免密 Redis 时，按普通本机程序启动，无需 Komo 确认，不读取或注入密码。需要由 Komo 核对项目配置时，使用 program_check。免密源声明 kind=redis、config 和目标字段名，省略 passwordEnv、connection 和该源的 purpose。返回 launchLocally=true 表示 Komo 未启动程序，仅在用户要求启动时按原方式启动一次。混合项目仍须声明全部数据源并走 program_run，其他数据源逐一核验、逐次确认，仅为受管数据源注入密码。禁止在拒绝后改报免密。
 - Komo 只管理数据库。Git、GitHub、依赖下载、普通 API 等操作不查 Komo，不索要许可或口令。
 - 受管数据库访问只向运行中的 Komo 请求许可。遇到 service_unavailable 时停止并请用户打开 Komo。不要自行启动应用、直接读取登记文件或钥匙串、沿用旧结果或另写脚本直连。
-- PostgreSQL 只读查询使用本机 Komo MCP 的 database_read，传入连接代号 connection、口令 purpose 和一条只读 SELECT sql。
+- PostgreSQL 和 SQL Server 只读查询使用本机 Komo MCP 的 database_read，传入 connection、purpose 和 sql。SQL Server 可选 parameters，按稳定键续页并检查 truncated，不假设各页共享快照。遇到拒绝、错误、取消或超时停止，不自动重试。
 - 仅在用户明确要求修改 PostgreSQL 时，数据写入用 Komo MCP 的 `database_write`（写许可），表和索引等结构变更用 `database_ddl`（DDL 许可）。每次传 `connection`、`purpose`（默认 `check`）和单条 `sql`，由桌面端核验并在独立事务内执行。UPDATE、DELETE 必须限定 WHERE，能确定影响行数时给写入传 `expectedRows`。仅 `committed: true` 表示已提交。遇到 `commit_unknown`、中断或超时不得自动重试，先按读许可核对结果。工具缺失、拒绝或语法不支持时停止，禁止用其他工具、脚本或程序运行许可绕过。
 - 用户给出口令时原样传入。直接数据库操作默认 check，启动项目程序默认 program。拒绝或不可用时停止，不换口令重试。
 - 启动需要受管数据库的本机项目程序使用 program_run（仅预检用 program_check）。传工作目录、非敏感启动参数、全部数据源配置路径和字段名、密码变量名。仅由 Komo 在本机匹配目标。每次都由用户在 Komo 确认，密码仅注入子进程。禁止代点确认、借启动直接查库、读取或记录密码。收到 PID 后另行核对就绪状态。
@@ -219,7 +242,9 @@ codex mcp get komo
 | `postgres_driver_unavailable` | 安装 Homebrew 的 `libpq`，再重试。 |
 | `mysql_driver_unavailable`、`redis_driver_unavailable` | 安装对应的本机驱动并重启 Komo。 |
 | `connection_failed` | 核对网络、端口、数据库名或库编号、账号及凭据。 |
-| 要在 MySQL、受管 Redis 或 SQL Server 上查业务数据或执行变更 | 可用下节的命令检查相应许可。尚无执行工具，停止操作。 |
+| `unsafe_permissions`、`read_scope_denied`、`session_mismatch` | 核对只读账号权限、字段范围和实际登录身份。不要改用其他入口。 |
+| `connection_timeout`、`query_timeout`、`query_cancelled`、`lock_timeout`、`connection_lost` | 停止分页，用 requestId 核对本机诊断记录，不把失败当空页。 |
+| MySQL、受管 Redis 业务查询或 SQL Server 变更 | 尚无执行工具，停止操作。 |
 
 ## 终端只检查数据库许可
 

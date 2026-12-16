@@ -1,6 +1,7 @@
 import CoreFoundation
 import Darwin
 import Foundation
+import Synchronization
 
 enum KomoMCP {
     private static let tool = "database_read"
@@ -24,13 +25,20 @@ enum KomoMCP {
     private static var schema: [String: Any] {
         [
             "name": tool,
-            "description": "由运行中的 Komo 核验许可后执行一条 PostgreSQL 只读 SELECT。purpose 填授权口令。用户未提供口令时用 check 核验一次。结果最多 100 行。",
+            "description": "按登记类型执行一条 PostgreSQL 或 SQL Server 只读 SELECT。默认口令 check。最多 100 行，检查 truncated 并按稳定唯一键分页。SQL Server 限 dbo 基表显式列或指定 INFORMATION_SCHEMA 视图，每页独立读取。",
             "inputSchema": [
                 "type": "object",
                 "properties": [
                     "connection": ["type": "string", "description": "Komo 登记的数据库连接代号"],
                     "purpose": ["type": "string", "description": "Komo 授权口令。原样传入用户提供的口令，未提供时传 check。"],
-                    "sql": ["type": "string", "description": "一条只读 SELECT，可包含 WITH"]
+                    "sql": ["type": "string", "description": "一条只读 SELECT，可包含 WITH"],
+                    "parameters": ["type": "array", "maxItems": 64, "description": "仅 SQL Server，@name 对应 name，值用文本或 null。",
+                        "items": ["type": "object", "additionalProperties": false, "required": ["name","type","value"],
+                            "properties": [
+                                "name": ["type": "string"],
+                                "type": ["type": "string", "enum": ["bigint","int","nvarchar","decimal","bit","date","datetime2","datetimeoffset"]] as [String: Any],
+                                "value": ["type": ["string","null"]]
+                            ] as [String: Any]] as [String: Any]] as [String: Any]
                 ],
                 "required": ["connection", "sql"],
                 "additionalProperties": false
@@ -123,23 +131,60 @@ enum KomoMCP {
         }
         let client = PermitServiceClient()
         let upgrade = MCPUpgrade()
+        let pending = Mutex<[String: ReadCancellation]>([:])
+        let output = DispatchQueue(label: "Komo.responses")
+        let group = DispatchGroup()
+        @Sendable func process(_ data: Data, ready: Bool, token: ReadCancellation) {
+            if let response = respond(data, runQuery: { try client.databaseRead($0, cancellation: token) },
+                                      probe: client.probe, upgradeReady: ready),
+               var json = try? JSONSerialization.data(withJSONObject: response) {
+                json.append(10)
+                output.sync { FileHandle.standardOutput.write(json) }
+            }
+        }
+        func key(_ id: Any?) -> String? {
+            if let id = id as? String { return "s" + id }
+            if let id = id as? NSNumber { return "n" + id.stringValue }
+            return nil
+        }
         // readLine normally buffers subsequent lines in libc. Those bytes would
         // be lost on exec, or leave poll waiting while a request is buffered.
         if upgrade != nil { setbuf(stdin, nil) }
         while upgrade == nil || MCPUpgrade.waitForInput() {
-            let ready = upgrade?.ready() ?? true
+            let ready = pending.withLock { $0.isEmpty } ? (upgrade?.ready() ?? true) : true
             guard let line = readLine() else { break }
-            if let response = respond(Data(line.utf8), runQuery: client.databaseRead,
-                                      probe: client.probe, upgradeReady: ready),
-               var json = try? JSONSerialization.data(withJSONObject: response) {
-                json.append(10)
-                FileHandle.standardOutput.write(json)
+            let data = Data(line.utf8)
+            let message = data.count <= 131_072 ? try? JSONSerialization.jsonObject(with: data) as? [String: Any] : nil
+            let args = message?["params"] as? [String: Any]
+            let token = ReadCancellation()
+            if message?["method"] as? String == "notifications/cancelled", let id = key(args?["requestId"]) {
+                pending.withLock { $0[id] }?.cancel()
+            } else if message?["method"] as? String == "tools/call", args?["name"] as? String == tool,
+                      let id = key(message?["id"]) {
+                guard pending.withLock({ items in
+                    guard items.count < 4, items[id] == nil else { return false }
+                    items[id] = token
+                    return true
+                }) else {
+                    let error = failure(id: message?["id"] ?? NSNull(), code: -32000, message: "busy")
+                    if let bytes = try? JSONSerialization.data(withJSONObject: error) {
+                        output.sync { FileHandle.standardOutput.write(bytes + [10]) }
+                    }
+                    continue
+                }
+                DispatchQueue.global().async(group: group) {
+                    process(data, ready: ready, token: token)
+                    pending.withLock { $0[id] = nil }
+                }
+            } else {
+                process(data, ready: ready, token: token)
             }
         }
+        group.wait()
         return 0
     }
 
-    static func respond(_ data: Data, runQuery: (String, String, String) throws -> [String: Any],
+    static func respond(_ data: Data, runQuery: (ReadRequest) throws -> [String: Any],
                         probe: (String, String) throws -> [String: Any] = PermitServiceClient().probe,
                         mutate: (MutationRequest) throws -> [String: Any] = PermitServiceClient().mutate,
                         program: (ProgramRequest) throws -> [String: Any] = PermitServiceClient().program,
@@ -170,7 +215,7 @@ enum KomoMCP {
                     本机免密 Redis（仅 localhost、127.0.0.1、::1，排除代理和隧道）例外。Agent 可按用户要求直接免密访问，不查许可、不带认证、不跟随重定向。要求认证或目标不明时停止。
                     只用本机免密 Redis 的程序由 Agent 正常启动，无需 Komo 确认。核验项目配置时，该源保留 kind、config 和目标键名，省略 passwordEnv、connection 和单项 purpose。launchLocally=true 表示尚未启动，用户要求启动时按原方式运行。
                     以下规则适用于其他数据库。MySQL 和受管 Redis 仅在用户要求试连时用 database_probe，需要读许可。禁止用它执行查询。
-                    数据库访问先由运行中的本机 Komo 核验许可。PostgreSQL 只读使用 database_read，数据写入使用 database_write，结构变更使用 database_ddl。三者独立授权，每次只传一条语句。只有 committed=true 才算提交成功。commit_unknown 或响应中断时停止并核对结果，不自动重试。
+                    PostgreSQL 和 SQL Server 只读使用 database_read，每页由桌面端独立核验。SQL Server 只支持当前库只读查询，可绑定 parameters，检查 truncated，按稳定键翻页，不共享快照。仅 PostgreSQL 写入使用 database_write，结构变更使用 database_ddl。三者独立授权，每次只传一条语句。只有 committed=true 才算提交成功。commit_unknown 或响应中断时停止并核对结果，不自动重试。
                     Agent 通过程序访问时，仅在用户要求启动需要数据库的本机项目程序时用 program_run 传原启动参数和全部数据源的项目配置路径、字段名及密码变量名。只核验用 program_check。不得传连接值或凭据，不可用于直接查库。混合项目仍须声明全部数据源，每次注入密码需用户在 Komo 确认，取消、超时或结果不明时不要自动重试。
                     用户提供的口令原样传入 purpose。Agent 直接访问默认 check，通过程序访问默认 program。程序的实际权限由数据库账号决定。许可被拒绝或工具不可用时停止并说明原因。
                     收到 service_unavailable 时停止并请用户确认 Komo 正在运行。收到 mcp_update_failed 时停止并请用户检查应用安装是否完整。禁止直接读取登记文件、钥匙串或自行连接数据库。
@@ -197,6 +242,12 @@ enum KomoMCP {
                     let input = try JSONSerialization.data(withJSONObject: arguments)
                     let request = try ProgramRequest.decode(input, launch: name == "program_run")
                     result = toolResult(try program(request), isError: false)
+                } else if name == tool {
+                    let input = try ReadRequest(arguments)
+                    do { result = toolResult(try runQuery(input), isError: false) }
+                    catch let error as DatabaseReadError {
+                        result = toolResult(["decision": error.code, "requestId": input.id.uuidString], isError: true)
+                    }
                 } else {
                     guard var args = arguments as? [String: String], let alias = args.removeValue(forKey: "connection") else {
                         return failure(id: id, code: -32602, message: "Invalid tool or arguments")
@@ -204,8 +255,6 @@ enum KomoMCP {
                     let purpose = args.removeValue(forKey: "purpose") ?? "check"
                     if name == probeTool && args.isEmpty {
                         result = toolResult(try probe(alias, purpose), isError: false)
-                    } else if name == tool && args.count == 1, let sql = args["sql"] {
-                        result = toolResult(try runQuery(alias, purpose, sql), isError: false)
                     } else {
                         return failure(id: id, code: -32602, message: "Invalid tool or arguments")
                     }

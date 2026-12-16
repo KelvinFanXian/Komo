@@ -2,6 +2,12 @@
 
 维护人：范显
 
+## 0.5.0 SQL Server 只读查询
+
+- 现有 `database_read` 根据登记类型路由，SQL Server 支持元数据、关联、非递归 CTE、统计和参数化查询。新增 `Komo database read` 转发同一 JSON。
+- 随应用提供解析器、驱动和运行时。桌面端分阶段核验许可，拒绝越权对象、写操作和不受支持的语法。
+- 每页返回完整行、列类型、截断原因、读取时间和追踪号。支持取消，独立请求不共享快照。详见[接入说明](AGENT_SETUP.md#sql-server-只读查询)。
+
 ## 0.4.1 批量同步语法与诊断日志
 
 - 支持多行 `INSERT ... ON CONFLICT DO UPDATE SET` 中的 `EXCLUDED` 赋值和 `目标表.列 = EXCLUDED.列` 条件保护。

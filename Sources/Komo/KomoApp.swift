@@ -31,6 +31,24 @@ enum KomoEntry {
     @MainActor
     static func main() {
         let arguments = CommandLine.arguments.dropFirst()
+        if Array(arguments) == ["database", "read"] {
+            do {
+                var data = Data()
+                while data.count <= 131_072,
+                      let chunk = try FileHandle.standardInput.read(upToCount: 8192), !chunk.isEmpty {
+                    data.append(chunk)
+                }
+                guard data.count <= 131_072, let args = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+                else { throw DatabaseReadError("invalid_request") }
+                let result = try PermitServiceClient().databaseRead(ReadRequest(args))
+                FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: result) + [10])
+                exit(0)
+            } catch {
+                let code = (error as? DatabaseReadError)?.code ?? "invalid_request"
+                print(String(decoding: try! JSONEncoder().encode(["decision": code]), as: UTF8.self))
+                exit(1)
+            }
+        }
         if arguments.first == "permit" {
             exit(PermitCommand.run(arguments: arguments.dropFirst()))
         }

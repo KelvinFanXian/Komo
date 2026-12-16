@@ -1,3 +1,5 @@
 .build/
+**/bin/
+**/obj/
 .DS_Store
 *.xcuserstate

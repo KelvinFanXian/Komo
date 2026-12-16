@@ -21,8 +21,13 @@ struct DatabaseRead {
         self.readCredential = readCredential
     }
 
-    func run(connection alias: String, purpose: String, sql: String) throws -> [String: Any] {
-        let request = PermitRequest(connection: alias, operation: .read, purpose: purpose)
+    func run(_ input: ReadRequest) throws -> [String: Any] {
+        try run(input, cancelled: { false })
+    }
+
+    func run(_ input: ReadRequest, cancelled: () -> Bool, server: SQLServerRead = .init()) throws -> [String: Any] {
+        let sql = input.sql
+        let request = PermitRequest(connection: input.connection, operation: .read, purpose: input.purpose)
         guard !sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               sql.utf8.count <= 16_384, !sql.utf8.contains(0) else {
             throw DatabaseReadError("invalid_query")
@@ -30,6 +35,17 @@ struct DatabaseRead {
 
         let registered = try authorizedConnection(request)
         let target = registered.target
+        if target.kind == .sqlServer {
+            return try server.run(input, target: target, password: {
+                guard let id = registered.credentialID, let secret = try? readCredential(id),
+                      !secret.isEmpty, !secret.utf8.contains(0) else { throw DatabaseReadError("credential_unavailable") }
+                return secret
+            }, validate: {
+                if cancelled() { throw DatabaseReadError("query_cancelled") }
+                try revalidate(registered, request: request)
+            }, cancelled: cancelled)
+        }
+        guard input.parameters.isEmpty else { throw DatabaseReadError("invalid_parameters") }
         let (driver, session, protected) = try connect(registered, request: request)
         defer { driver.finish(session) }
         try driver.begin(on: session, target: target, readOnly: true)
