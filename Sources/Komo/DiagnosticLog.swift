@@ -100,7 +100,7 @@ struct DiagnosticEntry: Codable, Identifiable, Sendable {
         "database_connection_failed", "database_query_failed", "postgres_driver_unavailable",
         "session_mismatch", "target_changed", "command_mismatch", "row_count_mismatch",
         "commit_failed", "commit_unknown", "launch_failed", "launch_not_confirmed",
-        "invalid_target_config", "query_failed", "other_error", "invalid_parameters",
+        "invalid_target_config", "target_not_found", "ambiguous_target", "query_failed", "other_error", "invalid_parameters",
         "sqlserver_driver_unavailable", "unsupported_type", "read_scope_denied", "unsafe_permissions",
         "query_timeout", "connection_timeout", "query_cancelled", "lock_timeout", "deadlock",
         "connection_lost", "cell_too_large", "row_too_large", "response_too_large", "unexpected_result",

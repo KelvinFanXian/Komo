@@ -239,6 +239,107 @@ final class ProgramLaunchTests: XCTestCase {
         }
     }
 
+    func testPreflightReportsAllSourcesOverIPCWithoutDisclosingRegistration() throws {
+        registry.grants[0].revokedAt = .now
+        registry.grants[1].pausedAt = .now
+        registry = try file.save(registry)
+        let testFile = try XCTUnwrap(file)
+        let client = PermitServiceClient(directory: root.appending(path: "sock").path)
+        let service = try PermitService(directory: client.directory, program: { input in
+            let database = DatabaseRead(file: testFile, credentialExists: { _ in true }, readCredential: { _ in
+                XCTFail("preflight must not read secrets")
+                return ""
+            })
+            return try ProgramLaunch(database: database, confirm: { _ in XCTFail("unexpected prompt"); return false })
+                .perform(input) { _, _ in XCTFail("unexpected launch"); return 1 }
+        })
+        defer { withExtendedLifetime(service) {} }
+        let check = ProgramRequest(directory: root.path, sources: request.sources + [try localSource()])
+        let args = try JSONSerialization.jsonObject(with: JSONEncoder().encode(check))
+        let data = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 1,
+            "method": "tools/call", "params": ["name": "program_check", "arguments": args]])
+        let reply = KomoMCP.respond(data, runQuery: client.databaseRead, program: client.program)
+        let result = try XCTUnwrap(reply?["result"] as? [String: Any])
+        XCTAssertEqual(result["isError"] as? Bool, true)
+        let payload = try XCTUnwrap(result["structuredContent"] as? [String: Any])
+        XCTAssertEqual(Set(payload.keys), ["decision", "sources"])
+        XCTAssertEqual(payload["decision"] as? String, "no_valid_grant")
+        let items = try XCTUnwrap(payload["sources"] as? [[String: Any]])
+        XCTAssertEqual(items.compactMap { $0["sourceIndex"] as? Int }, [0, 1, 2])
+        XCTAssertEqual(items.compactMap { $0["status"] as? String }, ["no_valid_grant", "paused", "local_redis"])
+        XCTAssertEqual(items.compactMap { ($0["nextAction"] as? String)?.contains("创建") }, [true, false, false])
+        let text = String(decoding: try JSONSerialization.data(withJSONObject: result), as: UTF8.self)
+        for secret in [root.path, "demo", "cache", "localhost", "reader", "DB_PASSWORD", "app.yml", "sample"] {
+            XCTAssertFalse(text.contains(secret))
+        }
+        registry.grants[0].revokedAt = nil
+        registry.grants[1].pausedAt = nil
+        registry = try file.save(registry)
+        XCTAssertEqual(try client.program(check)["count"] as? Int, 3)
+        registry.grants[1].pausedAt = .now
+        registry = try file.save(registry)
+        XCTAssertThrowsError(try client.program(request)) {
+            XCTAssertEqual(($0 as? DatabaseReadError)?.code, "paused")
+            XCTAssertNil(($0 as? DatabaseReadError)?.response["sources"])
+        }
+    }
+
+    func testPreflightDistinguishesConfigurationAndPermissionProblems() throws {
+        var missing = request.sources[0]
+        missing.connection = "different"
+        missing.passwordEnv = "OTHER_PASSWORD"
+        let invalid = ProgramSource(kind: .redis, config: "absent.env", hostKey: "HOST")
+        let check = ProgramRequest(directory: root.path, sources: request.sources + [missing, invalid])
+        registry.connections[1].setEnabled(false, for: PermitCapability(operation: .program))
+        registry = try file.save(registry)
+        XCTAssertThrowsError(try runner.perform(check)) {
+            XCTAssertEqual(($0 as? DatabaseReadError)?.checks, [.ready, .disabled, .missing, .config])
+        }
+        let noSecret = DatabaseRead(file: file, credentialExists: { _ in false }, readCredential: { _ in
+            XCTFail("unexpected password read"); return ""
+        })
+        XCTAssertThrowsError(try ProgramLaunch(database: noSecret).perform(check)) {
+            XCTAssertEqual(($0 as? DatabaseReadError)?.checks, [.credential, .disabled, .missing, .config])
+        }
+        var extra = registry.connections[0]
+        extra.id = UUID()
+        extra.alias = "another"
+        registry.connections.append(extra)
+        registry = try file.save(registry)
+        XCTAssertThrowsError(try runner.perform(check)) {
+            XCTAssertEqual(($0 as? DatabaseReadError)?.checks, [.ambiguous, .disabled, .missing, .config])
+        }
+        XCTAssertEqual(reads + approvals, 0)
+    }
+
+    func testPreflightCoversAllSixteenSourcesAndDoesNotGuessPurpose() throws {
+        let sources = (0..<16).map { index in
+            var source = request.sources[0]
+            source.passwordEnv = "FIXTURE_\(index)_PASSWORD"
+            return source
+        }
+        let check = ProgramRequest(directory: root.path, sources: sources, purpose: "fixture-scope")
+        XCTAssertThrowsError(try runner.perform(check)) {
+            XCTAssertEqual(($0 as? DatabaseReadError)?.checks, Array(repeating: .grant, count: 16))
+        }
+        registry.grants[0].purpose = "fixture-scope"
+        registry = try file.save(registry)
+        XCTAssertEqual(try runner.perform(check)["count"] as? Int, 16)
+        XCTAssertEqual(reads + approvals, 0)
+    }
+
+    func testPreflightRejectsMalformedSourceDecisions() throws {
+        let client = PermitServiceClient(directory: root.appending(path: "sock").path)
+        let service = try PermitService(directory: client.directory, program: { input in
+            ["decision": "no_valid_grant", "sourceDecisions": ["no_valid_grant", input.purpose ?? ""]]
+        })
+        defer { withExtendedLifetime(service) {} }
+        let check = ProgramRequest(directory: root.path, sources: request.sources, purpose: "untrusted-value")
+        XCTAssertThrowsError(try client.program(check)) {
+            XCTAssertEqual(($0 as? DatabaseReadError)?.code, "service_unavailable")
+        }
+    }
+
     func testSecondSourceFailsClosedBeforeReadingAnyPassword() throws {
         request.purpose = "check"
         denied("no_valid_grant")

@@ -9,7 +9,7 @@ enum KomoMCP {
     private static var probeSchema: [String: Any] {
         [
             "name": probeTool,
-            "description": "使用读许可测试 MySQL 或 Redis 连接，仅返回是否连通，不查询业务数据。",
+            "description": "仅在用户要求试连时按读许可测试 MySQL 或受管 Redis。只返回连通性，不能代替查询或程序预检。",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -25,7 +25,7 @@ enum KomoMCP {
     private static var schema: [String: Any] {
         [
             "name": tool,
-            "description": "按登记类型执行一条 PostgreSQL 或 SQL Server 只读 SELECT。默认口令 check。最多 100 行，检查 truncated 并按稳定唯一键分页。SQL Server 限 dbo 基表显式列或指定 INFORMATION_SCHEMA 视图，每页独立读取。",
+            "description": "普通查询或无适用固定脚本项目时，按登记类型执行一条 PostgreSQL 或 SQL Server 只读 SELECT。优先在库内聚合。默认口令 check。最多 100 行，检查 truncated 并按稳定唯一键分页。SQL Server 限 dbo 基表显式列或指定 INFORMATION_SCHEMA 视图，每页独立读取。",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -60,8 +60,8 @@ enum KomoMCP {
         return [
             "name": write ? "database_write" : "database_ddl",
             "description": write
-                ? "按写许可执行 PostgreSQL INSERT VALUES（含多行和 ON CONFLICT）、带 WHERE 的 UPDATE 或 DELETE。返回 committed 和 affectedRows。结果不明禁止重试。"
-                : "按 DDL 许可执行 PostgreSQL 建表、改表、删表、创建或删除索引、表列或索引注释。仅限明确授权的结构变更。结果不明禁止重试。",
+                ? "按写许可执行 PostgreSQL INSERT VALUES（含多行及 ON CONFLICT DO UPDATE SET 的 EXCLUDED 引用和等值条件保护）、带 WHERE 的 UPDATE 或 DELETE。返回 committed 和 affectedRows。结果不明禁止重试，拒绝后禁止转用程序。"
+                : "按 DDL 许可执行 PostgreSQL 建表、改表、删表、创建或删除索引、表列或索引注释和 ALTER SEQUENCE RESTART WITH 正整数。先核对序列避免回退。仅限明确授权的结构变更。结果不明禁止重试。",
             "inputSchema": ["type": "object", "properties": properties, "required": ["connection", "sql"],
                             "additionalProperties": false] as [String: Any],
             "annotations": ["readOnlyHint": false, "destructiveHint": true,
@@ -116,8 +116,8 @@ enum KomoMCP {
         return [
             "name": launch ? "program_run" : "program_check",
             "description": launch
-                ? "启动用户指定的本机项目程序。仅本机免密 Redis 时返回 launchLocally=true，由 Agent 按原方式直接启动，Komo 未启动进程。其他情况逐次确认后注入密码，返回 PID 不表示服务就绪。禁止借此查库。"
-                : "核对项目数据源，不启动、不获取密码、不试连。仅本机免密 Redis 时返回 launchLocally=true，无需 Komo 启动确认。",
+                ? "仅在用户要求启动时运行已有本机项目，数据处理须先通过 program_check。独立核验全部数据源。仅本机免密 Redis 时返回 launchLocally=true，由 Agent 按原方式直接启动，Komo 未启动进程。其他情况逐次确认后注入密码，返回 PID 不表示服务就绪。禁止临时脚本、数据库客户端或绕过拒绝。"
+                : "已有适用固定脚本项目时预检全部数据源，不启动、不获取密码、不试连。失败时按 sources[].sourceIndex（从 0 开始）定位。仅 no_valid_grant 提示核对口令和期限，缺少时请用户在 Komo 创建「程序」许可。用户确认已配置后复检。仅本机免密 Redis 时返回 launchLocally=true，无需 Komo 启动确认。",
             "inputSchema": ["type": "object", "additionalProperties": false, "properties": properties,
                             "required": launch ? ["directory", "sources", "command"] : ["directory", "sources"]] as [String: Any],
             "annotations": ["readOnlyHint": !launch, "destructiveHint": launch, "openWorldHint": launch]
@@ -216,6 +216,8 @@ enum KomoMCP {
                     只用本机免密 Redis 的程序由 Agent 正常启动，无需 Komo 确认。核验项目配置时，该源保留 kind、config 和目标键名，省略 passwordEnv、connection 和单项 purpose。launchLocally=true 表示尚未启动，用户要求启动时按原方式运行。
                     以下规则适用于其他数据库。MySQL 和受管 Redis 仅在用户要求试连时用 database_probe，需要读许可。禁止用它执行查询。
                     PostgreSQL 和 SQL Server 只读使用 database_read，每页由桌面端独立核验。SQL Server 只支持当前库只读查询，可绑定 parameters，检查 truncated，按稳定键翻页，不共享快照。仅 PostgreSQL 写入使用 database_write，结构变更使用 database_ddl。三者独立授权，每次只传一条语句。只有 committed=true 才算提交成功。commit_unknown 或响应中断时停止并核对结果，不自动重试。
+                    普通任务直接用数据库 MCP。大批量核对、复杂迁移等适合脚本时，先查工作区有无适用的固定脚本项目，核实入口、读写范围、全部数据源和密码注入方式。没有适用项目就保守使用现有 MCP，能力不足时停止并提示升级 Komo。禁止临时写脚本、按口令选路径或在拒绝后切换通道。
+                    有适用项目先 program_check。仅对 no_valid_grant 说明程序、原因、已知连接代号或源角色、操作范围和账号权限风险，提示用户在 Komo 核对口令及期限，缺少时创建「程序」许可。其他问题按原因停止。用户确认配置后原请求复检，通过且用户要求启动才用 program_run，启动后核对结果。
                     Agent 通过程序访问时，仅在用户要求启动需要数据库的本机项目程序时用 program_run 传原启动参数和全部数据源的项目配置路径、字段名及密码变量名。只核验用 program_check。不得传连接值或凭据，不可用于直接查库。混合项目仍须声明全部数据源，每次注入密码需用户在 Komo 确认，取消、超时或结果不明时不要自动重试。
                     用户提供的口令原样传入 purpose。Agent 直接访问默认 check，通过程序访问默认 program。程序的实际权限由数据库账号决定。许可被拒绝或工具不可用时停止并说明原因。
                     收到 service_unavailable 时停止并请用户确认 Komo 正在运行。收到 mcp_update_failed 时停止并请用户检查应用安装是否完整。禁止直接读取登记文件、钥匙串或自行连接数据库。
@@ -260,7 +262,7 @@ enum KomoMCP {
                     }
                 }
             } catch let error as DatabaseReadError {
-                result = toolResult(["decision": error.code], isError: true)
+                result = toolResult(error.response, isError: true)
             } catch {
                 result = toolResult(["decision": "query_failed"], isError: true)
             }
@@ -270,7 +272,12 @@ enum KomoMCP {
         return ["jsonrpc": "2.0", "id": id, "result": result]
     }
 
-    private static func toolResult(_ object: [String: Any], isError: Bool) -> [String: Any] {
+    private static func toolResult(_ payload: [String: Any], isError: Bool) -> [String: Any] {
+        var object = payload
+        if isError, let code = object["decision"] as? String,
+           ["unsupported_statement", "unsupported_database"].contains(code) {
+            object["nextAction"] = "停止并说明当前 MCP 不支持的操作。确需该能力时提示升级 Komo，不改用脚本或程序许可绕过。"
+        }
         let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data()
         return [
             "content": [["type": "text", "text": String(decoding: data, as: UTF8.self)]],

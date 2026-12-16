@@ -4,7 +4,22 @@ import Foundation
 struct DatabaseReadError: Error {
     let code: String
 
-    init(_ code: String) { self.code = code }
+    let checks: [ProgramSourceCheck]
+
+    init(_ code: String, checks: [ProgramSourceCheck] = []) {
+        self.code = code
+        self.checks = checks
+    }
+
+    var response: [String: Any] {
+        var result: [String: Any] = ["decision": code]
+        if !checks.isEmpty {
+            result["sources"] = checks.enumerated().map { index, check -> [String: Any] in
+                ["sourceIndex": index, "status": check.rawValue, "nextAction": check.nextAction]
+            }
+        }
+        return result
+    }
 }
 
 struct DatabaseRead {

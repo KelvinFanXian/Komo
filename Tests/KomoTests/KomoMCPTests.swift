@@ -124,6 +124,23 @@ final class KomoMCPTests: XCTestCase {
         XCTAssertNotNil(try call(["connection": "sample", "purpose": "check", "sql": "SELECT 1"])["error"])
     }
 
+    func testUpgradeGuidanceOnlyForUnsupportedOperations() throws {
+        let data = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 1,
+            "method": "tools/call", "params": ["name": "database_read",
+            "arguments": ["connection": "fixture", "sql": "SELECT 1"]]])
+        for code in ["unsupported_statement", "unsupported_database", "no_valid_grant", "paused", "query_timeout"] {
+            let reply = KomoMCP.respond(data, runQuery: { _ in throw DatabaseReadError(code) },
+                                        program: { _ in XCTFail("no fallback"); return [:] })
+            let result = try XCTUnwrap(reply?["result"] as? [String: Any])
+            XCTAssertEqual(result["isError"] as? Bool, true)
+            let payload = try XCTUnwrap(result["structuredContent"] as? [String: Any])
+            XCTAssertNotNil(payload["requestId"])
+            XCTAssertEqual(payload["decision"] as? String, code)
+            XCTAssertEqual((payload["nextAction"] as? String)?.contains("升级 Komo") == true,
+                           code.hasPrefix("unsupported_"))
+        }
+    }
+
     private func call(purpose: String, database: DatabaseRead) throws -> String? {
         let request = try JSONSerialization.data(withJSONObject: [
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",

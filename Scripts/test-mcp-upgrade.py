@@ -54,6 +54,14 @@ def test_upgrade(root):
                 "database_read", "database_probe", "database_write", "database_ddl", "program_check", "program_run"
             } and replies[1] == {}
             assert replies[2]["serverInfo"]["version"] == version
+            guidance = replies[2]["instructions"]
+            for phrase in ("固定脚本项目", "升级 Komo", "创建「程序」许可", "拒绝后切换通道"):
+                assert phrase in guidance, phrase
+            descriptions = {item["name"]: item["description"] for item in replies[0]["tools"]}
+            assert "sourceIndex" in descriptions["program_check"]
+            assert "program_check" in descriptions["program_run"]
+            assert "EXCLUDED" in descriptions["database_write"]
+            assert "ALTER SEQUENCE" in descriptions["database_ddl"]
             # No calls may be forwarded while a bundle is missing, invalid or misidentified.
             call = dict(id=4, method="tools/call", params=dict(name="database_read",
                         arguments=dict(connection="fixture", purpose="check", sql="")))

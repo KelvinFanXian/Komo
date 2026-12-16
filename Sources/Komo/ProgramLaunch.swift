@@ -62,6 +62,36 @@ struct ProgramRequest: Codable {
     }
 }
 
+// Only fixed codes and actions may leave the desktop. The caller knows its own source order.
+enum ProgramSourceCheck: String {
+    case ready, paused
+    case localRedis = "local_redis"
+    case grant = "no_valid_grant"
+    case disabled = "capability_disabled"
+    case credential = "missing_credential"
+    case config = "invalid_target_config"
+    case missing = "target_not_found"
+    case ambiguous = "ambiguous_target"
+    case invalid = "invalid_request"
+
+    var blocksLaunch: Bool { self != .ready && self != .localRedis }
+
+    var nextAction: String {
+        switch self {
+        case .ready: "无需补充许可"
+        case .localRedis: "本机免密 Redis，无需程序许可"
+        case .grant: "请用户在 Komo 核对程序口令及期限，缺少时为该连接创建「程序」许可，配置后重新预检"
+        case .paused: "请用户核对暂停状态"
+        case .disabled: "请用户核对程序能力开关"
+        case .credential: "请用户在 Komo 核对独立凭据"
+        case .config: "核对项目配置路径、字段和实际启动环境"
+        case .missing: "请用户核对目标与连接登记"
+        case .ambiguous: "仅使用已确认的连接代号消除歧义"
+        case .invalid: "核对请求字段，不猜测口令"
+        }
+    }
+}
+
 struct ProgramLaunch {
     private enum Binding: Equatable {
         case localRedis(ConnectionTarget)
@@ -93,12 +123,15 @@ struct ProgramLaunch {
     }
 
     private func resolve(_ request: ProgramRequest, root: URL) throws -> [Binding] {
-        let targets = try request.sources.map { try $0.target(in: root) }
-        if request.sources.allSatisfy(\.requestsLocalRedis) { return targets.map(Binding.localRedis) }
-        guard let registry = try? database.file.load() else { throw DatabaseReadError("local_state_unavailable") }
+        // Read project files before taking the authorization snapshot, including on both launch rechecks.
+        let targets = request.sources.map { source in Result { try source.target(in: root) } }
+        let registry = request.sources.allSatisfy(\.requestsLocalRedis) ? nil : try? database.file.load()
         let now = Date()
-        return try zip(request.sources, targets).map { source, target in
+        func bind(_ index: Int) throws -> Binding {
+            let source = request.sources[index]
+            let target = try targets[index].get()
             if source.requestsLocalRedis { return .localRedis(target) }
+            guard let registry else { throw DatabaseReadError("local_state_unavailable") }
             guard let variable = source.passwordEnv else { throw DatabaseReadError("invalid_request") }
             let matches = registry.connections.filter {
                 (source.connection == nil || $0.alias == source.connection) && $0.target.matchesProgram(target)
@@ -116,6 +149,24 @@ struct ProgramLaunch {
             return .managed(Managed(variable: variable, id: record.id, revision: record.targetRevision,
                                     credential: id, alias: record.alias, target: record.target, grant: grant.id))
         }
+
+        // Only preflight collects all outcomes. A launch always fails at the first problem.
+        guard request.command == nil else { return try request.sources.indices.map(bind) }
+        var bindings = [Binding]()
+        var checks = [ProgramSourceCheck]()
+        for (index, source) in request.sources.enumerated() {
+            do {
+                bindings.append(try bind(index))
+                checks.append(source.requestsLocalRedis ? .localRedis : .ready)
+            } catch let error as DatabaseReadError {
+                guard let check = ProgramSourceCheck(rawValue: error.code), check.blocksLaunch else { throw error }
+                checks.append(check)
+            }
+        }
+        if let first = checks.first(where: \.blocksLaunch) {
+            throw DatabaseReadError(first.rawValue, checks: checks)
+        }
+        return bindings
     }
 
     private func executableID(_ path: String) throws -> String {
@@ -249,8 +300,8 @@ enum ProgramCommand {
             print(String(decoding: data, as: UTF8.self))
             return 0
         } catch {
-            let code = (error as? DatabaseReadError)?.code ?? "invalid_request"
-            let data = try? JSONSerialization.data(withJSONObject: ["decision": code])
+            let failure = (error as? DatabaseReadError) ?? DatabaseReadError("invalid_request")
+            let data = try? JSONSerialization.data(withJSONObject: failure.response)
             print(String(decoding: data ?? Data(), as: UTF8.self))
             return 1
         }

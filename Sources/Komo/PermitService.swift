@@ -71,6 +71,15 @@ struct PermitServiceClient {
     func program(_ request: ProgramRequest) throws -> [String: Any] {
         let reply = try send(.program(request))
         guard let code = reply["decision"] as? String else { throw IPC.unavailable }
+        if let raw = reply["sourceDecisions"] {
+            guard request.command == nil, let codes = raw as? [String], codes.count == request.sources.count,
+                  (1...16).contains(codes.count) else { throw IPC.unavailable }
+            let checks = codes.compactMap(ProgramSourceCheck.init(rawValue:))
+            guard checks.count == codes.count, checks.first(where: \.blocksLaunch)?.rawValue == code else {
+                throw IPC.unavailable
+            }
+            throw DatabaseReadError(code, checks: checks)
+        }
         guard code == "allowed" else { throw DatabaseReadError(code) }
         if reply["launchLocally"] as? Bool == true {
             guard !request.sources.isEmpty, request.sources.allSatisfy(\.requestsLocalRedis),
@@ -196,7 +205,11 @@ final class PermitService {
                             }
                         }
                     } catch let error as DatabaseReadError {
-                        reply = ["decision": error.code]
+                        if error.checks.isEmpty {
+                            reply = ["decision": error.code]
+                        } else {
+                            reply = ["decision": error.code, "sourceDecisions": error.checks.map(\.rawValue)]
+                        }
                     } catch {
                         reply = ["decision": "query_failed"]
                     }
