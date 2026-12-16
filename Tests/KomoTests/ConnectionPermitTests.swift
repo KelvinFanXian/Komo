@@ -255,7 +255,7 @@ final class ConnectionPermitTests: XCTestCase {
         XCTAssertTrue(registry.setGrantPaused(true, id: grant.id, at: now))
         _ = try file.save(registry)
         let saved = try file.load()
-        XCTAssertEqual(saved.version, 5)
+        XCTAssertEqual(saved.version, PermitRegistry.currentVersion)
         XCTAssertEqual(saved.grants[0].pausedAt, now)
         XCTAssertEqual(saved.decision(for: grant.request(for: connection.alias), at: now) { _ in true }, .paused)
     }

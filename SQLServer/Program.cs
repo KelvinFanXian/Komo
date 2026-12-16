@@ -16,7 +16,7 @@ try
     var query = JsonSerializer.Deserialize<Query>(Console.ReadLine()!)!;
     var policy = QueryPolicy.Parse(query.sql);
     var parameters = Binding.Validate(policy, query.parameters);
-    Console.WriteLine("connect");
+    Console.WriteLine(query.pinned ? "connectPinned" : "connect");
     var target = JsonSerializer.Deserialize<Target>(Console.ReadLine()!)!;
     var page = await Session.Run(query, policy, parameters, target, both.Token);
     both.Token.ThrowIfCancellationRequested();

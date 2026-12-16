@@ -104,7 +104,10 @@ struct DiagnosticEntry: Codable, Identifiable, Sendable {
         "sqlserver_driver_unavailable", "unsupported_type", "read_scope_denied", "unsafe_permissions",
         "query_timeout", "connection_timeout", "query_cancelled", "lock_timeout", "deadlock",
         "connection_lost", "cell_too_large", "row_too_large", "response_too_large", "unexpected_result",
-        "authentication_failed", "object_unavailable", "database_denied"
+        "authentication_failed", "object_unavailable", "database_denied",
+        "certificate_invalid", "certificate_untrusted", "certificate_mismatch", "certificate_unavailable",
+        "certificate_name_mismatch", "certificate_expired", "certificate_not_yet_valid",
+        "tls_handshake_failed", "network_failed", "connection_refused", "dns_failed"
     ]
 
     private static func safeDecision(_ value: String) -> String {
@@ -116,7 +119,8 @@ struct DiagnosticEntry: Codable, Identifiable, Sendable {
         let syntax = hint.map { " · \($0.label)" } ?? ""
         let stats = returnedRows.map { " · \($0) 行 · \(responseBytes ?? 0) B" } ?? ""
         let trace = action == .databaseRead ? " · \(id.uuidString)" : ""
-        return "\(timestamp) · \(action.label) · \(decision)\(syntax) · \(durationMilliseconds) ms"
+        let guidance = SQLServerRead.guidance[decision].map { " · " + $0 } ?? ""
+        return "\(timestamp) · \(action.label) · \(decision)\(syntax) · \(durationMilliseconds) ms\(guidance)"
             + stats + (truncated == true ? " · 已截断" : "") + trace
     }
 }

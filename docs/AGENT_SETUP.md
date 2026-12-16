@@ -33,7 +33,7 @@ Agent 可以先检查是否已注册 `komo`，接着按客户端的配置方式�
 
 ### SQL Server 只读查询
 
-从 0.5.0 起，在「连接许可」登记 SQL Server，选择数据库读并给专用的只读登录名授权。主机名需要匹配可信服务器证书，使用固定 TCP 端口，默认 1433。驱动和运行时随应用提供。目标为 SQL Server 2016 及以上版本，数据库兼容级别至少 130，权限检查使用 `OPENJSON`。不会修改数据库设置。首次升级后若工具参数仍是旧版，重新加载 MCP 工具列表。
+从 0.5.0 起，在「连接许可」登记 SQL Server，选择数据库读并给专用的只读登录名授权。默认验证系统信任链和证书主机名，使用固定 TCP 端口，默认 1433。驱动和运行时随应用提供。目标为 SQL Server 2016 及以上版本，数据库兼容级别至少 130，权限检查使用 `OPENJSON`。不会修改数据库设置。首次升级后若工具参数仍是旧版，重新加载 MCP 工具列表。
 
 `database_read` 仍接受原来的三个字段。以下示例使用可选参数，命令行入口 `Komo database read` 从标准输入接收同一 JSON，只转发给桌面应用。
 
@@ -53,6 +53,19 @@ Agent 可以先检查是否已注册 `komo`，接着按客户端的配置方式�
 - 每页最多 100 行、128 列，按完整行计算约 32 KiB JSON 预算。单元格上限 4096 个 UTF-16 单元，二进制最多 2048 字节并按十六进制返回。值为文本或 null，保留空串、空格、长整数和小数精度，时间保留原小数位和偏移。返回 columns、columnTypes、rows、returnedRows、truncated、truncationReason、requestId、readAt 和 consistency。
 - 优先省略 TOP，由 Komo 多探一行。truncated 为 true 时，按最后一条完整行的唯一键续查，原因可为 rows、bytes 或 cell。单行无法容纳时返回 row_too_large 或 cell_too_large，缩小字段范围。自行指定 TOP 时，即使未截断也要继续翻页至空集。复合键可用 `WHERE dt > @time OR (dt = @time AND id > @id) ORDER BY dt,id`，结束后核对同范围总数、唯一键和缺失项。
 - 每次请求使用 READ COMMITTED。不同请求不共享快照，读写并发时不能保证跨页、跨表一致。正式切换应使用停写窗口或另行验证的快照。不要以 NOLOCK 绕过锁等待。
+
+### SQL Server 证书核对
+
+0.5.2 默认保持系统验证。管理员确认使用内部签发或自签名证书且需要固定一张证书时，按以下步骤操作。
+
+1. 向管理员索取当前 SQL Server 实例实际出示的**单张服务器公钥证书**（DER 或 PEM，扩展名 .cer、.crt、.der 或 .pem）。不要使用私钥、PFX、证书链或 CA 根证书。
+2. 在 Komo「连接许可」找到对应连接，点「编辑连接和凭据」→「SQL Server · TLS」→「导入服务器证书…」。确认目标、主题和有效期，通过另一条可信渠道与管理员核对 SHA-256 指纹。不一致或来源不明时取消。
+3. 点「已核对，使用此证书」，再点「保存」。仅调整证书会保留凭据和授权。用户明确要求复查后，按原读许可发起一次范围内的只读查询。
+4. 换证时重新核对。选择「恢复系统验证」并保存可移除固定证书。更改连接目标会清除固定证书并使原授权失效。
+
+固定后仍强制加密。驱动以证书精确匹配替代系统链和主机名校验，Komo 另查有效期。只作用于该连接的 Komo SQL Server 读取，不修改系统信任或其他程序。副本随登记加密保存。保存新版登记后旧客户端无法读取新格式。
+
+Agent 收到证书错误应停止并按 `nextAction` 引导，不索取证书、指纹、密码或私钥，不自动重试。
 
 ### PostgreSQL 写入与 DDL
 
@@ -265,6 +278,11 @@ codex mcp get komo
 | `missing_credential`、`credential_unavailable` | 确认连接已登记凭据，并确认 Komo 可以访问对应的本机钥匙串。 |
 | `postgres_driver_unavailable` | 安装 Homebrew 的 `libpq`，再重试。 |
 | `mysql_driver_unavailable`、`redis_driver_unavailable` | 安装对应的本机驱动并重启 Komo。 |
+| `certificate_untrusted`、`certificate_invalid`、`certificate_name_mismatch` | 核对证书链、主机名与有效期，参见[证书核对](#sql-server-证书核对)。 |
+| `certificate_mismatch`、`certificate_expired`、`certificate_not_yet_valid` | 检查证书轮换、有效期和本机时间。 |
+| `certificate_unavailable`、`tls_handshake_failed` | 分别检查本机临时存储、服务器 TLS 配置及协议兼容性。 |
+| `dns_failed`、`connection_refused`、`network_failed` | 分别检查名称解析、监听状态和网络可达性。 |
+| `authentication_failed`、`database_denied` | 分别核对数据库账号及凭据、目标库访问权限。 |
 | `connection_failed` | 核对网络、端口、数据库名或库编号、账号及凭据。 |
 | `unsafe_permissions`、`read_scope_denied`、`session_mismatch` | 核对只读账号权限、字段范围和实际登录身份。不要改用其他入口。 |
 | `connection_timeout`、`query_timeout`、`query_cancelled`、`lock_timeout`、`connection_lost` | 停止分页，用 requestId 核对本机诊断记录，不把失败当空页。 |

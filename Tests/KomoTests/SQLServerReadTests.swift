@@ -23,6 +23,91 @@ final class SQLServerReadTests: XCTestCase {
 
     override func tearDownWithError() throws { try FileManager.default.removeItem(at: root) }
 
+    private func fixtureCertificate() throws -> ServerCertificate {
+        let url = root.appending(path: "fixture.pem")
+        let generator = Process()
+        generator.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+        generator.arguments = ["req", "-new", "-newkey", "rsa:2048", "-x509", "-nodes", "-days", "1",
+                               "-subj", "/CN=fixture.invalid", "-keyout", "/dev/null", "-out", url.path]
+        generator.standardError = FileHandle.nullDevice
+        try generator.run()
+        generator.waitUntilExit()
+        XCTAssertEqual(generator.terminationStatus, 0)
+        return try ServerCertificate(file: url)
+    }
+
+    func testImportSingleCertificateAndValidity() throws {
+        let pin = try fixtureCertificate()
+        let der = try ServerCertificate(data: pin.der)
+        XCTAssertEqual(der.fingerprint, pin.fingerprint)
+        XCTAssertEqual(der.fingerprint.count, 95)
+        try pin.validate(at: pin.starts)
+        XCTAssertThrowsError(try pin.validate(at: pin.starts.addingTimeInterval(-1)))
+        XCTAssertThrowsError(try pin.validate(at: pin.expires))
+        let pem = try Data(contentsOf: root.appending(path: "fixture.pem"))
+        for invalid in [Data(), Data("not a certificate".utf8), pem + pem, pin.der + pin.der,
+                        pem + Data("-----BEGIN PRIVATE KEY-----".utf8), Data(repeating: 0, count: 65537)] {
+            XCTAssertThrowsError(try ServerCertificate(data: invalid))
+        }
+    }
+
+    func testPinIsPerTargetAndChangesStopInFlightRead() throws {
+        let original = registry.connections[0]
+        XCTAssertNil(original.serverCertificate)
+        let cert = try fixtureCertificate()
+        registry.connections[0].serverCertificate = cert.der
+        registry = try file.save(registry)
+        let saved = try file.load().connections[0]
+        XCTAssertEqual(saved.serverCertificate, cert.der)
+        let request = PermitRequest(connection: original.alias, operation: .read, purpose: "check")
+        let db = DatabaseRead(file: file, credentialExists: { _ in true }, readCredential: { _ in "fixture" })
+        try db.revalidate(saved, request: request)
+        XCTAssertThrowsError(try db.revalidate(original, request: request))
+        var copy = saved
+        copy.target.address = "another.invalid"
+        XCTAssertNil(copy.serverCertificate)
+        copy = saved
+        copy.target.kind = .postgresql
+        XCTAssertNil(copy.serverCertificate)
+        copy.serverCertificate = cert.der
+        XCTAssertFalse(copy.isValid)
+        registry.connections[0].serverCertificate = nil
+        registry = try file.save(registry)
+        XCTAssertThrowsError(try db.revalidate(saved, request: request))
+        try db.revalidate(original, request: request)
+    }
+
+    func testPinnedRequestCannotDowngradeOrAcceptAgentOverride() throws {
+        for key in ["pinned", "certificate", "serverCertificate", "trustServerCertificate"] {
+            XCTAssertThrowsError(try ReadRequest(args.merging([key: true]) { $1 }))
+        }
+        registry.connections[0].serverCertificate = try fixtureCertificate().der
+        registry = try file.save(registry)
+        let script = root.appending(path: "old-worker")
+        try "#!/bin/sh\nread -r input\necho connect\n".write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+        let db = DatabaseRead(file: file, credentialExists: { _ in true }, readCredential: { _ in
+            XCTFail("no secret for an incompatible worker")
+            return ""
+        })
+        XCTAssertThrowsError(try db.run(ReadRequest(args), cancelled: { false }, server: SQLServerRead(executable: script))) {
+            XCTAssertEqual(($0 as? DatabaseReadError)?.code, "sqlserver_driver_unavailable")
+        }
+    }
+
+    func testTLSGuidanceAndDiagnosticsUseOnlyFixedCodes() throws {
+        for (code, hint) in SQLServerRead.guidance {
+            let data = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 1,
+                "method": "tools/call", "params": ["name": "database_read", "arguments": args]])
+            let reply = try XCTUnwrap(KomoMCP.respond(data, runQuery: { _ in throw DatabaseReadError(code) }))
+            let result = try XCTUnwrap(reply["result"] as? [String: Any])
+            let body = try XCTUnwrap(result["structuredContent"] as? [String: Any])
+            XCTAssertEqual(Set(body.keys), ["decision", "requestId", "nextAction"])
+            XCTAssertEqual(body["nextAction"] as? String, hint)
+            XCTAssertEqual(DiagnosticEntry(action: .databaseRead, decision: code, durationMilliseconds: 1).decision, code)
+        }
+    }
+
     func testReadIPCAndDiagnosticTrace() throws {
         let log = DiagnosticLog(directory: root.appending(path: "diagnostics"))
         let client = PermitServiceClient(directory: root.appending(path: "ipc").path)

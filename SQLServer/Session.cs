@@ -1,8 +1,8 @@
 using Microsoft.Data.SqlClient;
 using System.Data;
 
-record Target(string host, int port, string database, string account, string password);
-record Query(string sql, Binding[] parameters);
+record Target(string host, int port, string database, string account, string password, byte[]? certificate = null);
+record Query(string sql, Binding[] parameters, bool pinned = false);
 
 sealed class Session
 {
@@ -76,21 +76,8 @@ sealed class Session
     public static async Task<Page> Run(Query query, QueryPolicy policy, List<SqlParameter> parameters,
                                       Target target, CancellationToken ct)
     {
-        var options = new SqlConnectionStringBuilder {
-            DataSource = $"tcp:{target.host},{target.port}", InitialCatalog = target.database,
-            UserID = target.account, Password = target.password, ApplicationName = "Komo",
-            Encrypt = SqlConnectionEncryptOption.Mandatory, TrustServerCertificate = false,
-            ConnectTimeout = 5, ConnectRetryCount = 0, Pooling = false, PersistSecurityInfo = false
-        };
-        using var db = new SqlConnection(options.ConnectionString);
-        try { await db.OpenAsync(ct); }
-        catch (SqlException e) when (!ct.IsCancellationRequested)
-        {
-            throw new Rejected(e.Number switch {
-                -2 => "connection_timeout", 18456 => "authentication_failed", 4060 => "database_denied",
-                _ => "connection_failed"
-            });
-        }
+        if (query.pinned != (target.certificate != null)) throw new Rejected("certificate_invalid");
+        using var db = await ServerTls.Open(target, ct);
         await VerifySession(db, target, policy, ct);
         Console.WriteLine("execute");
         if (await Console.In.ReadLineAsync(ct) != "ok") throw new Rejected("query_cancelled");

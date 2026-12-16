@@ -787,6 +787,9 @@ struct ConnectionPermitView: View {
                 detailRow("访问地址", value: connection.target.address)
                 detailRow(connection.target.resourceLabel, value: connection.target.resource)
                 detailRow("账号", value: connection.target.account)
+                if connection.target.kind == .sqlServer {
+                    detailRow("只读 TLS", value: connection.serverCertificate == nil ? "系统验证" : "仅信任指定证书")
+                }
                 detailRow("钥匙串凭据", value: hasCredential ? "已登记" : "待登记")
             }
             if !history.isEmpty {
@@ -1005,6 +1008,9 @@ private struct ConnectionPermitEditor: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            if draft.target.kind == .sqlServer {
+                SQLServerTrustEditor(certificate: $draft.serverCertificate, target: draft.target)
+            }
             Section("本机钥匙串") {
                 SecureField("新凭据", text: $secret, prompt: Text("密码或令牌"))
                     .disabled(removeCredential || !draft.target.isComplete)
@@ -1033,7 +1039,83 @@ private struct ConnectionPermitEditor: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 500, height: draft.target.kind == .redis ? 500 : 460)
+        .frame(width: draft.target.kind == .sqlServer ? 560 : 500,
+               height: draft.target.kind == .sqlServer ? 660 : (draft.target.kind == .redis ? 500 : 460))
+    }
+}
+
+private struct SQLServerTrustEditor: View {
+    @Binding var certificate: Data?
+    let target: ConnectionTarget
+    @State private var importing = false
+    @State private var candidate: ServerCertificate?
+    @State private var problem: String?
+
+    var body: some View {
+        Section("SQL Server · TLS") {
+            HStack {
+                Label(certificate == nil ? "系统验证" : "仅信任指定证书",
+                      systemImage: certificate == nil ? "lock.shield" : "pin.fill")
+                Spacer()
+                if certificate != nil {
+                    Button("恢复系统验证") { certificate = nil; problem = nil }
+                }
+                Button(certificate == nil ? "导入服务器证书…" : "更换证书…") { importing = true }
+                    .disabled(!target.isComplete)
+            }
+            if let certificate, let pin = try? ServerCertificate(data: certificate) {
+                details(pin)
+            } else if certificate != nil {
+                Text("证书无效，读取已阻止。请重新导入。").foregroundStyle(.red)
+            } else {
+                Text("默认验证证书链和主机名。内部或自签名证书可导入单张公钥证书，仅用于此连接的只读查询。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let problem { Text(problem).font(.caption).foregroundStyle(.red) }
+        }
+        .fileImporter(isPresented: $importing, allowedContentTypes: ["cer", "crt", "der", "pem"].compactMap {
+            UTType(filenameExtension: $0)
+        }) { result in
+            do {
+                let url = try result.get()
+                let access = url.startAccessingSecurityScopedResource()
+                defer { if access { url.stopAccessingSecurityScopedResource() } }
+                let pin = try ServerCertificate(file: url)
+                try pin.validate()
+                problem = nil
+                candidate = pin
+            } catch {
+                problem = "请使用一张有效期内的 DER 或 PEM 服务器公钥证书，不含私钥或证书链。"
+            }
+        }
+        .sheet(isPresented: Binding(get: { candidate != nil }, set: { if !$0 { candidate = nil } })) {
+            if let pin = candidate {
+                VStack(alignment: .leading, spacing: 14) {
+                    Label("核对服务器证书", systemImage: "lock.shield").font(.headline)
+                    Text(target.address).textSelection(.enabled)
+                    details(pin)
+                    Text("请通过独立渠道与管理员核对 SHA-256 指纹。保存后，此连接将用证书精确匹配替代系统证书链和主机名验证。证书更换或到期后需重新核对。")
+                    HStack {
+                        Spacer()
+                        Button("取消", role: .cancel) { candidate = nil }.keyboardShortcut(.cancelAction)
+                        Button("已核对，使用此证书") { certificate = pin.der; candidate = nil }
+                    }
+                }.padding(24).frame(width: 490)
+            }
+        }
+    }
+
+    private func details(_ pin: ServerCertificate) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(pin.subject).lineLimit(2)
+            Text("\(pin.starts.formatted()) – \(pin.expires.formatted())")
+                .foregroundStyle(.secondary)
+            Text("SHA-256  " + pin.fingerprint).font(.system(.caption, design: .monospaced))
+                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            if (try? pin.validate()) == nil {
+                Text("证书不在有效期内，读取已阻止。").foregroundStyle(.red)
+            }
+        }.font(.caption)
     }
 }
 

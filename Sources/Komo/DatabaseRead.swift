@@ -51,7 +51,7 @@ struct DatabaseRead {
         let registered = try authorizedConnection(request)
         let target = registered.target
         if target.kind == .sqlServer {
-            return try server.run(input, target: target, password: {
+            return try server.run(input, target: target, certificate: registered.serverCertificate, password: {
                 guard let id = registered.credentialID, let secret = try? readCredential(id),
                       !secret.isEmpty, !secret.utf8.contains(0) else { throw DatabaseReadError("credential_unavailable") }
                 return secret
@@ -170,7 +170,8 @@ struct DatabaseRead {
     func revalidate(_ original: PermitConnection, request: PermitRequest) throws {
         let latest = try authorizedConnection(request)
         guard latest.id == original.id, latest.targetRevision == original.targetRevision,
-              latest.target == original.target, latest.credentialID == original.credentialID else {
+              latest.target == original.target, latest.serverCertificate == original.serverCertificate,
+              latest.credentialID == original.credentialID else {
             throw DatabaseReadError("target_changed")
         }
     }

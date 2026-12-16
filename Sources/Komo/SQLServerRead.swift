@@ -57,14 +57,32 @@ final class ReadCancellation: Sendable {
 }
 
 struct SQLServerRead {
+    static let guidance = [
+        "certificate_untrusted": "请管理员核对证书链。内部证书可在 Komo 编辑该连接，导入并独立核对服务器公钥证书。",
+        "certificate_name_mismatch": "请核对服务器证书中的主机名与目标，勿关闭校验。",
+        "certificate_invalid": "证书校验失败。请管理员核对证书链、主机名及有效期。内部证书可在 Komo 编辑连接时导入并核对。",
+        "certificate_mismatch": "固定证书校验失败。请管理员核实证书是否轮换，确认新指纹前停止连接。",
+        "certificate_expired": "固定的服务器证书已过期，请核对并导入新证书。",
+        "certificate_not_yet_valid": "证书尚未生效，请核对有效期与本机时间。",
+        "certificate_unavailable": "无法准备本机证书文件，请检查临时存储。",
+        "tls_handshake_failed": "TLS 握手失败，请检查服务器加密配置与协议兼容性。",
+        "network_failed": "网络连接失败，请检查网络和目标可达性。",
+        "dns_failed": "无法解析服务器名称，请检查网络和名称解析。",
+        "connection_refused": "服务器拒绝建立连接，请核对服务监听状态。",
+        "authentication_failed": "数据库登录失败，请在 Komo 核对已登记凭据和账号状态。",
+        "database_denied": "数据库拒绝访问，请管理员核对目标库及账号权限。"
+    ]
+
     var executable = Bundle.main.url(forResource: "KomoSql", withExtension: nil, subdirectory: "SQLServer")
 
-    func run(_ input: ReadRequest, target: ConnectionTarget, password: () throws -> String,
+    func run(_ input: ReadRequest, target: ConnectionTarget, certificate: Data? = nil, password: () throws -> String,
              validate: () throws -> Void, cancelled: () -> Bool) throws -> [String: Any] {
         guard let executable else { throw DatabaseReadError("sqlserver_driver_unavailable") }
         guard let parts = URLComponents(string: "tcp://\(target.address)"), let host = parts.host,
               target.isComplete, host.range(of: #"^[a-zA-Z0-9._-]+$|^\[[0-9a-fA-F:]+\]$"#,
                   options: .regularExpression) != nil else { throw DatabaseReadError("incomplete_target") }
+        let pin = try certificate.map { try ServerCertificate(data: $0) }
+        try pin?.validate()
         let worker = Process()
         worker.executableURL = executable
         worker.currentDirectoryURL = executable.deletingLastPathComponent()
@@ -106,18 +124,23 @@ struct SQLServerRead {
             }
             throw DatabaseReadError("response_too_large")
         }
-        struct Query: Encodable { let sql: String; let parameters: [ReadRequest.Parameter] }
-        try send(JSONEncoder().encode(Query(sql: input.sql, parameters: input.parameters)))
+        struct Query: Encodable { let sql: String; let parameters: [ReadRequest.Parameter]; let pinned: Bool }
+        try send(JSONEncoder().encode(Query(sql: input.sql, parameters: input.parameters, pinned: pin != nil)))
         var response = try line()
         var authorized = false
-        if response == Data("connect".utf8) {
+        if response == Data("connect".utf8) || response == Data("connectPinned".utf8) {
+            guard (pin != nil) == (response == Data("connectPinned".utf8)) else {
+                throw DatabaseReadError("sqlserver_driver_unavailable")
+            }
             try validate()
             let secret = try password()
             try validate()
-            try send(JSONSerialization.data(withJSONObject: [
+            var destination: [String: Any] = [
                 "host": host, "port": parts.port ?? 1433, "database": target.resource,
                 "account": target.account, "password": secret
-            ]))
+            ]
+            if let pin { destination["certificate"] = pin.der.base64EncodedString() }
+            try send(JSONSerialization.data(withJSONObject: destination))
             response = try line()
             if response == Data("execute".utf8) {
                 try validate()

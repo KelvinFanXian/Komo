@@ -219,6 +219,7 @@ enum KomoMCP {
                     普通任务直接用数据库 MCP。大批量核对、复杂迁移等适合脚本时，先查工作区有无适用的固定脚本项目，核实入口、读写范围、全部数据源和密码注入方式。没有适用项目就保守使用现有 MCP，能力不足时停止并提示升级 Komo。禁止临时写脚本、按口令选路径或在拒绝后切换通道。
                     有适用项目先 program_check。仅对 no_valid_grant 说明程序、原因、已知连接代号或源角色、操作范围和账号权限风险，提示用户在 Komo 核对口令及期限，缺少时创建「程序」许可。其他问题按原因停止。用户确认配置后原请求复检，通过且用户要求启动才用 program_run，启动后核对结果。
                     Agent 通过程序访问时，仅在用户要求启动需要数据库的本机项目程序时用 program_run 传原启动参数和全部数据源的项目配置路径、字段名及密码变量名。只核验用 program_check。不得传连接值或凭据，不可用于直接查库。混合项目仍须声明全部数据源，每次注入密码需用户在 Komo 确认，取消、超时或结果不明时不要自动重试。
+                    SQL Server 返回证书错误时停止并按 nextAction 引导用户在 Komo 核对。只有用户可在桌面端指定证书。不要请求证书、指纹或私钥，不换口令或自动重试。
                     用户提供的口令原样传入 purpose。Agent 直接访问默认 check，通过程序访问默认 program。程序的实际权限由数据库账号决定。许可被拒绝或工具不可用时停止并说明原因。
                     收到 service_unavailable 时停止并请用户确认 Komo 正在运行。收到 mcp_update_failed 时停止并请用户检查应用安装是否完整。禁止直接读取登记文件、钥匙串或自行连接数据库。
                     其他数据库操作只可通过 Komo permit check 核对许可，未提供执行工具时停止。
@@ -277,6 +278,9 @@ enum KomoMCP {
         if isError, let code = object["decision"] as? String,
            ["unsupported_statement", "unsupported_database"].contains(code) {
             object["nextAction"] = "停止并说明当前 MCP 不支持的操作。确需该能力时提示升级 Komo，不改用脚本或程序许可绕过。"
+        }
+        if isError, let code = object["decision"] as? String, let hint = SQLServerRead.guidance[code] {
+            object["nextAction"] = hint
         }
         let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data()
         return [

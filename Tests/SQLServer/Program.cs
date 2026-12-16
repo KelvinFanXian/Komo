@@ -76,4 +76,18 @@ var next = Page.Collect(["x"],["nvarchar"],wide.Skip(first.returnedRows));
 Assert(first.truncationReason=="bytes" && first.returnedRows+next.returnedRows==10, "byte cap");
 Reject(()=>Page.Collect(["x"],["nvarchar"],[[new string('x',4097)]]),"cell_too_large");
 Reject(()=>Page.Collect(["x","y"],["nvarchar","nvarchar"],[[new string('中',4000),new string('中',4000)]]),"row_too_large");
+Reject(() => ServerTls.Validate([0x30,0], DateTime.UtcNow), "certificate_invalid");
+Assert(ServerTls.Classify(new Exception("RemoteCertificateNameMismatch"), false) == "certificate_name_mismatch", "name");
+Assert(ServerTls.Classify(new Exception("certificate"), true) == "certificate_mismatch", "pin");
+Assert(ServerTls.Classify(new Exception("UntrustedRoot"), false) == "certificate_untrusted", "trust");
+Assert(ServerTls.Classify(new System.Security.Authentication.AuthenticationException("handshake"), false)
+    == "tls_handshake_failed", "TLS");
+Assert(ServerTls.Classify(new Exception("private details"), false) == "connection_failed", "unknown");
+Assert(ServerTls.Classify(new TimeoutException(), true) == "connection_timeout", "timeout");
+foreach (var (socket, code) in new[] {
+    (System.Net.Sockets.SocketError.HostNotFound, "dns_failed"),
+    (System.Net.Sockets.SocketError.ConnectionRefused, "connection_refused"),
+    (System.Net.Sockets.SocketError.NetworkUnreachable, "network_failed")
+}) Assert(ServerTls.Classify(new Exception("wrapper", new System.Net.Sockets.SocketException((int)socket)), false)
+         == code, "network");
 Console.WriteLine("SQL Server offline checks passed");

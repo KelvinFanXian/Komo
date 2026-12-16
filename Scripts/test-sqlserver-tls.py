@@ -1,0 +1,102 @@
+"""Run a TLS-only TDS fixture on loopback with throwaway certificates. No SQL Server required."""
+from base64 import b64encode
+import json
+from pathlib import Path
+import socket
+import ssl
+import struct
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKER = ROOT / ".build/app/Komo.app/Contents/Resources/SQLServer/KomoSql"
+
+
+def generate(directory, name):
+    cert = directory / (name + ".pem")
+    key = directory / (name + ".key")
+    config = directory / "fixture.cnf"
+    config.write_text("[req]\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\n[ext]\n"
+                      "subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n")
+    subprocess.run(["/usr/bin/openssl", "req", "-new", "-x509", "-nodes", "-days", "1",
+                    "-config", config, "-newkey", "rsa:2048", "-subj", "/CN=127.0.0.1",
+                    "-keyout", key, "-out", cert], check=True, capture_output=True)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.maximum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(cert, key)
+    der = ssl.PEM_cert_to_DER_cert(cert.read_text())
+    return context, b64encode(der).decode()
+
+
+def handshake(conn, context):
+    # SqlClient wraps TLS handshake records in TDS PRELOGIN frames.
+    def receive():
+        header = conn.recv(8, socket.MSG_WAITALL)
+        if len(header) != 8:
+            raise EOFError
+        length = int.from_bytes(header[2:4], "big")
+        assert header[0] == 18 and length > 8
+        data = conn.recv(length - 8, socket.MSG_WAITALL)
+        if len(data) != length - 8:
+            raise EOFError
+        return data
+
+    def send(data):
+        conn.sendall(struct.pack("!BBHHBB", 4, 1, len(data) + 8, 0, 1, 0) + data)
+
+    receive()
+    send(bytes.fromhex("00 000b 0006 01 0011 0001 ff 100000000000 01"))
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    tls = context.wrap_bio(incoming, outgoing, server_side=True)
+    try:
+        while True:
+            incoming.write(receive())
+            try:
+                tls.do_handshake()
+            except ssl.SSLWantReadError:
+                if outgoing.pending:
+                    send(outgoing.read())
+                continue
+            if outgoing.pending:
+                send(outgoing.read())
+            # Observe only the TLS record type. Do not read or process application data.
+            return conn.recv(1) == b"\x17"
+    except (EOFError, ConnectionError, ssl.SSLError):
+        return False
+
+
+def check(context, pin, accepted):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.settimeout(7)
+        listener.listen(1)
+        with subprocess.Popen([WORKER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as worker:
+            query = {"sql": "SELECT 1", "parameters": [], "pinned": pin is not None}
+            worker.stdin.write(json.dumps(query) + "\n")
+            worker.stdin.flush()
+            assert worker.stdout.readline().strip() == ("connectPinned" if pin else "connect")
+            target = dict(host="127.0.0.1", port=listener.getsockname()[1], database="fixture",
+                          account="fixture", password="fixture", certificate=pin)
+            worker.stdin.write(json.dumps(target) + "\n")
+            worker.stdin.flush()
+            conn, _ = listener.accept()
+            with conn:
+                conn.settimeout(6)
+                proceeded = handshake(conn, context)
+            result = json.loads(worker.stdout.readline())
+            assert worker.wait(timeout=8) == 0
+            assert set(result) == {"decision"}
+            assert proceeded == accepted, (proceeded, result)
+            if not accepted:
+                expected = {"certificate_mismatch"} if pin else {"certificate_untrusted", "certificate_invalid"}
+                assert result["decision"] in expected, result
+            print("TLS accepted" if proceeded else result["decision"])
+
+
+with tempfile.TemporaryDirectory() as temp:
+    context, first = generate(Path(temp), "first")
+    changed, replacement = generate(Path(temp), "replacement")
+    check(context, None, False)
+    check(context, first, True)
+    check(changed, first, False)
+    check(changed, replacement, True)

@@ -128,7 +128,10 @@ struct PermitConnection: Codable, Identifiable {
     var id = UUID()
     var alias = ""
     var displayName: String?
-    var target = ConnectionTarget()
+    var target = ConnectionTarget() {
+        didSet { if target != oldValue { serverCertificate = nil } }
+    }
+    var serverCertificate: Data?
     var targetRevision = UUID()
     var credentialID: UUID?
     var paused = false
@@ -158,7 +161,11 @@ struct PermitConnection: Codable, Identifiable {
     }
 
     var isValid: Bool {
-        !alias.isEmpty && alias.utf8.count <= 64 && alias.utf8.allSatisfy {
+        if let serverCertificate {
+            guard target.kind == .sqlServer, target.isComplete,
+                  (1...ServerCertificate.derLimit).contains(serverCertificate.count) else { return false }
+        }
+        return !alias.isEmpty && alias.utf8.count <= 64 && alias.utf8.allSatisfy {
             (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
         } && (target.isComplete || (credentialID == nil && importedAuthorization != nil))
     }
@@ -245,8 +252,8 @@ enum PermitDecision: String, Codable {
 }
 
 struct PermitRegistry: Codable {
-    // Older clients must not silently ignore grant pauses after the next save.
-    static let currentVersion = 5
+    // Older clients must not silently ignore a pinned certificate.
+    static let currentVersion = 6
     fileprivate(set) var version = Self.currentVersion
     var revision: UUID?
     var connections: [PermitConnection] = []
