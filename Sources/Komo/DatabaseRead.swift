@@ -30,6 +30,23 @@ struct DatabaseRead {
 
         let registered = try authorizedConnection(request)
         let target = registered.target
+        let (driver, session, protected) = try connect(registered, request: request)
+        defer { driver.finish(session) }
+        try driver.begin(on: session, target: target, readOnly: true)
+        try revalidate(registered, request: request)
+        // DECLARE accepts a SELECT query. The extended protocol rejects additional statements.
+        try driver.command("DECLARE komo_read NO SCROLL CURSOR FOR \(sql)", on: session)
+        try revalidate(registered, request: request)
+        let rows = try driver.tuples("FETCH FORWARD \(Self.rowLimit + 1) FROM komo_read", on: session) { result in
+            formatRows(result, driver: driver, protected: protected)
+        }
+        try driver.command("ROLLBACK", on: session)
+        return rows
+    }
+
+    private func connect(_ registered: PermitConnection, request: PermitRequest) throws
+        -> (PostgresDriver, OpaquePointer, [String]) {
+        let target = registered.target
         guard target.kind == .postgresql else { throw DatabaseReadError("unsupported_database") }
         guard let locator = URLComponents(string: "postgresql://\(target.address)"),
               let host = locator.host, !host.isEmpty, !host.contains(","), !host.contains("/"),
@@ -39,41 +56,74 @@ struct DatabaseRead {
         let password: String
         do {
             password = try readCredential(credentialID)
+            guard !password.isEmpty, !password.utf8.contains(0) else { throw DatabaseReadError("credential_unavailable") }
         } catch {
             throw DatabaseReadError("credential_unavailable")
         }
 
-        // Revalidate immediately before opening a socket and again before running caller SQL.
         let driver = try PostgresDriver()
+        let readOnlyOption = request.operation == .read ? "-c default_transaction_read_only=on " : ""
         try revalidate(registered, request: request)
         let session = try driver.connect([
             ("host", connectHost), ("port", String(locator.port ?? 5432)),
             ("dbname", target.resource), ("user", target.account), ("password", password),
             ("connect_timeout", "5"), ("client_encoding", "UTF8"), ("gssencmode", "disable"),
             ("sslmode", "prefer"), ("application_name", "Komo MCP"),
-            ("options", "-c default_transaction_read_only=on -c statement_timeout=5000 -c lock_timeout=2000")
+            ("options", "\(readOnlyOption)-c standard_conforming_strings=on -c statement_timeout=5000 -c lock_timeout=2000")
         ])
-        defer { driver.finish(session) }
-        try driver.command("BEGIN TRANSACTION READ ONLY", on: session)
-        let verified = try driver.tuples("""
-            SELECT pg_catalog.current_database(), session_user, current_user,
-                   pg_catalog.current_setting('transaction_read_only'),
-                   pg_catalog.current_setting('default_transaction_read_only')
-            """, on: session) { result in
-            driver.row(result, at: 0)
+        return (driver, session, [target.address, connectHost, target.account, target.resource, password])
+    }
+
+    func mutate(_ input: MutationRequest) throws -> [String: Any] {
+        try mutate(input) { registered, request in
+            let (driver, session, _) = try connect(registered, request: request)
+            return MutationSession(begin: {
+                try driver.begin(on: session, target: registered.target, readOnly: false)
+            }, execute: { sql in
+                try driver.executeChange(sql, on: session)
+            }, commit: {
+                let (tag, _) = try driver.executeChange("COMMIT", on: session)
+                guard tag == "COMMIT" else { throw DatabaseReadError("commit_failed") }
+            }, rollback: {
+                try? driver.command("ROLLBACK", on: session)
+            }, close: { driver.finish(session) })
         }
-        guard verified == [target.resource, target.account, target.account, "on", "on"] else {
-            throw DatabaseReadError("session_mismatch")
+    }
+
+    func mutate(_ input: MutationRequest,
+                open: (PermitConnection, PermitRequest) throws -> MutationSession) throws -> [String: Any] {
+        let change = try PostgresMutation(sql: input.sql, operation: input.operation)
+        if let expected = input.expectedRows, expected < 0 || change.operation != .write {
+            throw DatabaseReadError("invalid_request")
+        }
+        let request = PermitRequest(connection: input.connection, operation: change.operation, purpose: input.purpose)
+        let registered = try authorizedConnection(request)
+        guard registered.target.kind == .postgresql else { throw DatabaseReadError("unsupported_database") }
+        let transaction = try open(registered, request)
+        var committed = false
+        defer {
+            if !committed { transaction.rollback() }
+            transaction.close()
+        }
+        try transaction.begin()
+        try revalidate(registered, request: request)
+        let (tag, rows) = try transaction.execute(input.sql)
+        var reply: [String: Any] = ["decision": "allowed", "command": change.command, "committed": true]
+        switch change.operation {
+        case .write:
+            guard let rows, rows >= 0, tag == (change.command == "INSERT" ? "INSERT 0 \(rows)" : "\(change.command) \(rows)") else {
+                throw DatabaseReadError("command_mismatch")
+            }
+            if let expected = input.expectedRows, rows != expected { throw DatabaseReadError("row_count_mismatch") }
+            reply["affectedRows"] = rows
+        case .ddl:
+            guard tag == change.command else { throw DatabaseReadError("command_mismatch") }
+        default: throw DatabaseReadError("wrong_operation")
         }
         try revalidate(registered, request: request)
-        // DECLARE accepts a SELECT query. The extended protocol rejects additional statements.
-        try driver.command("DECLARE komo_read NO SCROLL CURSOR FOR \(sql)", on: session)
-        try revalidate(registered, request: request)
-        let rows = try driver.tuples("FETCH FORWARD \(Self.rowLimit + 1) FROM komo_read", on: session) { result in
-            formatRows(result, driver: driver, protected: [target.address, connectHost, target.account, target.resource, password])
-        }
-        try driver.command("ROLLBACK", on: session)
-        return rows
+        do { try transaction.commit() } catch { throw DatabaseReadError("commit_unknown") }
+        committed = true
+        return reply
     }
 
     func authorizedConnection(_ request: PermitRequest) throws -> PermitConnection {
@@ -140,6 +190,22 @@ struct DatabaseRead {
     }
 }
 
+struct MutationRequest: Codable, Sendable {
+    let connection: String
+    let purpose: String
+    let operation: PermitOperation
+    let sql: String
+    var expectedRows: Int?
+}
+
+struct MutationSession {
+    let begin: () throws -> Void
+    let execute: (String) throws -> (String, Int?)
+    let commit: () throws -> Void
+    let rollback: () -> Void
+    let close: () -> Void
+}
+
 private final class PostgresDriver {
     private typealias Connect = @convention(c) (
         UnsafePointer<UnsafePointer<CChar>?>?, UnsafePointer<UnsafePointer<CChar>?>?, Int32
@@ -161,6 +227,9 @@ private final class PostgresDriver {
     private let status: Status
     private let execute: Execute
     private let clear: Release
+    private typealias ResultText = @convention(c) (OpaquePointer) -> UnsafePointer<CChar>?
+    private let commandStatus: ResultText
+    private let commandTuples: ResultText
     private let resultStatus: Status
     private let setNotice: SetNotice
     let finish: @convention(c) (OpaquePointer) -> Void
@@ -189,6 +258,8 @@ private final class PostgresDriver {
             status = try symbol("PQstatus", Status.self)
             execute = try symbol("PQexecParams", Execute.self)
             clear = try symbol("PQclear", Release.self)
+            commandStatus = try symbol("PQcmdStatus", ResultText.self)
+            commandTuples = try symbol("PQcmdTuples", ResultText.self)
             resultStatus = try symbol("PQresultStatus", Status.self)
             setNotice = try symbol("PQsetNoticeProcessor", SetNotice.self)
             finish = try symbol("PQfinish", Release.self)
@@ -224,6 +295,29 @@ private final class PostgresDriver {
         }
         _ = setNotice(session, { _, _ in }, nil)
         return session
+    }
+
+    func begin(on session: OpaquePointer, target: ConnectionTarget, readOnly: Bool) throws {
+        try command(readOnly ? "BEGIN TRANSACTION READ ONLY" : "BEGIN", on: session)
+        let verified = try tuples("""
+            SELECT pg_catalog.current_database(), session_user, current_user,
+                   pg_catalog.current_setting('transaction_read_only'),
+                   pg_catalog.current_setting('default_transaction_read_only'),
+                   pg_catalog.current_setting('standard_conforming_strings'),
+                   pg_catalog.current_setting('client_encoding')
+            """, on: session) { row($0, at: 0) }
+        let mode = readOnly ? "on" : "off"
+        guard verified == [target.resource, target.account, target.account, mode, mode, "on", "UTF8"] else {
+            throw DatabaseReadError("session_mismatch")
+        }
+    }
+
+    func executeChange(_ sql: String, on session: OpaquePointer) throws -> (String, Int?) {
+        try withResult(sql, on: session, expectedStatus: 1) { result in
+            let tag = commandStatus(result).map(String.init(cString:)) ?? ""
+            let count = commandTuples(result).flatMap { Int(String(cString: $0)) }
+            return (tag, count)
+        }
     }
 
     func command(_ sql: String, on session: OpaquePointer) throws {

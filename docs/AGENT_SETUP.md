@@ -1,6 +1,6 @@
 # 配置本机 Agent
 
-这份指南以 Codex 为例。Komo 区分两种访问方式。Agent 直接访问时，Komo 核验操作并执行支持的查询或试连。Agent 通过程序访问时，Komo 逐次确认启动，程序使用数据库账号的实际权限。支持本机 STDIO MCP 的其他客户端可以使用同一启动命令。
+这份指南以 Codex 为例。Komo 区分两种访问方式。Agent 直接访问时，Komo 核验操作并执行支持的查询、写入、结构变更或试连。Agent 通过程序访问时，Komo 逐次确认启动，程序使用数据库账号的实际权限。支持本机 STDIO MCP 的其他客户端可以使用同一启动命令。
 
 **本机免密 Redis 可直接使用。** 详见[免密例外](#本机免密-redis)。其他数据库使用以下许可流程。
 
@@ -27,9 +27,37 @@ Agent 可以先检查是否已注册 `komo`，接着按客户端的配置方式�
 1. 将 Komo 安装到「应用程序」目录并打开。选择「连接许可 → 新增连接 → PostgreSQL」。已有连接可以直接打开相应卡片。
 2. 填写「连接代号」「访问地址」「数据库」「账号」，在「本机钥匙串 → 新凭据」填写数据库凭据并保存。下面用 `demo-pg` 作为示例代号，请使用自己的测试库代号。
 3. 在该连接的卡片上点盾牌图标「授权 Agent 直接访问」，将能力设为「数据库读」，口令填 `check`，设置有效期并点「保存授权」。用已有授权时，按登记的口令原样填写。
-4. PostgreSQL 只读工具需要本机的 [Homebrew libpq](https://formulae.brew.sh/formula/libpq)。尚未安装时，在终端运行 `brew install libpq`。
+4. PostgreSQL 工具需要本机的 [Homebrew libpq](https://formulae.brew.sh/formula/libpq)。尚未安装时，在终端运行 `brew install libpq`。
 
 「口令」是 Komo 用来匹配授权的值，对应请求字段 `purpose`。数据库密码只在「本机钥匙串」处输入。连接地址、账号和凭据留在本机。
+
+### PostgreSQL 写入与 DDL
+
+在盾牌菜单按需授予写或 DDL。已有同类授权继续有效，无须重复登记。Agent 按用户要求生成业务 SQL，Komo 在本机检查语句、核对许可、读取凭据并执行。读、写、DDL 和程序运行分别授权。
+
+| 工具 | 支持范围 |
+| --- | --- |
+| `database_write` | `INSERT ... VALUES` 支持多行和 `ON CONFLICT`，`UPDATE` 和 `DELETE` 必须带 `WHERE`。支持常量赋值、简单比较、`IN`、`IS NULL` 等条件。 |
+| `database_ddl` | 常见的建表、改表、删表、创建或删除索引，以及表、列和索引注释。 |
+
+以下是两个独立的工具参数示例。写入前先明确修改范围，能预知影响行数时传入 `expectedRows`，不符即回滚。
+
+`database_write`
+
+```json
+{"connection":"demo-pg","purpose":"check","sql":"UPDATE items SET active = true WHERE id = 1","expectedRows":1}
+```
+
+`database_ddl`
+
+```json
+{"connection":"demo-pg","purpose":"check","sql":"CREATE INDEX items_label_idx ON items (label)"}
+```
+
+- 每次调用限单条 SQL，UTF-8 最多 96 KiB，整条 MCP 消息最多 128 KiB。语句超时 5 秒，锁等待上限 2 秒。分批调用各自提交，后续失败不会撤回先前已提交的批次。
+- 采用限定语法。不接收文件、多语句、SQL 注释、子查询、`WITH`、`INSERT ... SELECT`、`RETURNING`、`DO`、存储过程、事务命令、`TRUNCATE` 或 `CASCADE`。需要复合操作时先评估事务边界，不要自动拆分。
+- Komo 执行前和提交前复核目标与许可。只有 `committed: true` 表示提交成功。写入回执的 `affectedRows` 是数据库报告的直接影响行数，不含触发器等间接变更。按需使用独立读许可对账。
+- 使用最小权限数据库账号。Komo 无法推断已有触发器、规则或默认值的所有副作用。事务回滚也不保证撤回序列递增和数据库外的副作用。回执不返回业务行、SQL、数据库原始错误或凭据。
 
 ### 本机免密 Redis
 
@@ -120,7 +148,7 @@ codex mcp get komo
 
 ### 其他本机 Agent
 
-在客户端的 MCP 设置中添加 STDIO 服务器，使用上表的命令和两个参数。保存后重新加载会话，确认工具列表里能看到 `database_read`、`database_probe`、`program_check` 和 `program_run`。客户端需要在运行 Komo 的这台 Mac 上启动该进程。
+在客户端的 MCP 设置中添加 STDIO 服务器，使用上表的命令和两个参数。保存后重新加载会话，确认工具列表里能看到 `database_read`、`database_write`、`database_ddl`、`database_probe`、`program_check` 和 `program_run`。客户端需要在运行 Komo 的这台 Mac 上启动该进程。
 
 ## 3. 让 Agent 默认走 Komo
 
@@ -134,6 +162,7 @@ codex mcp get komo
 - Komo 只管理数据库。Git、GitHub、依赖下载、普通 API 等操作不查 Komo，不索要许可或口令。
 - 受管数据库访问只向运行中的 Komo 请求许可。遇到 service_unavailable 时停止并请用户打开 Komo。不要自行启动应用、直接读取登记文件或钥匙串、沿用旧结果或另写脚本直连。
 - PostgreSQL 只读查询使用本机 Komo MCP 的 database_read，传入连接代号 connection、口令 purpose 和一条只读 SELECT sql。
+- 仅在用户明确要求修改 PostgreSQL 时，数据写入用 Komo MCP 的 `database_write`（写许可），表和索引等结构变更用 `database_ddl`（DDL 许可）。每次传 `connection`、`purpose`（默认 `check`）和单条 `sql`，由桌面端核验并在独立事务内执行。UPDATE、DELETE 必须限定 WHERE，能确定影响行数时给写入传 `expectedRows`。仅 `committed: true` 表示已提交。遇到 `commit_unknown`、中断或超时不得自动重试，先按读许可核对结果。工具缺失、拒绝或语法不支持时停止，禁止用其他工具、脚本或程序运行许可绕过。
 - 用户给出口令时原样传入。直接数据库操作默认 check，启动项目程序默认 program。拒绝或不可用时停止，不换口令重试。
 - 启动需要受管数据库的本机项目程序使用 program_run（仅预检用 program_check）。传工作目录、非敏感启动参数、全部数据源配置路径和字段名、密码变量名。仅由 Komo 在本机匹配目标。每次都由用户在 Komo 确认，密码仅注入子进程。禁止代点确认、借启动直接查库、读取或记录密码。收到 PID 后另行核对就绪状态。
 - 仅在用户要求测试 MySQL 或受管 Redis 连接时调用 database_probe，传 connection 和 purpose，需要读许可。
@@ -160,6 +189,10 @@ codex mcp get komo
 | 看到的现象 | 对应操作 |
 | --- | --- |
 | `/mcp` 里没有 Komo | 检查 Agent 是否在本机运行、应用路径与两个启动参数是否正确，保存配置后重启客户端。 |
+| 找不到 `database_write` 或 `database_ddl` | 确认 Komo 版本至少为 0.4.0。旧会话若缓存工具清单，重新加载 Komo MCP 或新建会话。 |
+| `unsupported_statement`、`where_required` | 检查工具与语句类型以及支持范围。更新和删除须明确限制目标行。 |
+| `row_count_mismatch` | 本次事务已回滚。先用读许可核对范围，禁止自动去掉行数限制重试。 |
+| `commit_unknown`、请求超时或中断 | 可能已提交。停止后续写入，先用读许可核对实际结果，禁止直接重放。 |
 | 找不到 `database_read` | 确认 Agent 加载的是支持 MCP 的 Komo 版本，检查启动命令是否为 `Komo mcp stdio`。 |
 | `service_unavailable` | 打开 Komo，确认应用正在运行且服务启动成功。若已运行，检查 MCP 和命令行指向同一份应用。 |
 | `mcp_update_failed` | 停止操作，检查原安装路径下的 Komo 是否完整、签名有效且版本不低于 0.2.3。修复后下一条消息会重新检查。 |
@@ -175,7 +208,7 @@ codex mcp get komo
 | `postgres_driver_unavailable` | 安装 Homebrew 的 `libpq`，再重试。 |
 | `mysql_driver_unavailable`、`redis_driver_unavailable` | 安装对应的本机驱动并重启 Komo。 |
 | `connection_failed` | 核对网络、端口、数据库名或库编号、账号及凭据。 |
-| 要读取 MySQL、受管 Redis、SQL Server 业务数据，或写库、执行 DDL | 可用下节的命令检查相应许可。尚无执行工具，停止操作。 |
+| 要在 MySQL、受管 Redis 或 SQL Server 上查业务数据或执行变更 | 可用下节的命令检查相应许可。尚无执行工具，停止操作。 |
 
 ## 终端只检查数据库许可
 

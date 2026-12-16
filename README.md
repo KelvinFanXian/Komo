@@ -61,7 +61,7 @@ Java 进程从仓库外启动时，Komo 还会按 `-jar` 指向的文件定位�
 
 | 类型 | 目标 | 可授权 | 已接入的直接操作 |
 | --- | --- | --- | --- |
-| PostgreSQL | 数据库名 | 读、写、DDL | 只读查询 |
+| PostgreSQL | 数据库名 | 读、写、DDL | 只读查询、单条写入、常用表和索引变更 |
 | SQL Server | 数据库名 | 读、写、DDL | 许可检查 |
 | MySQL | 数据库名 | 读、写、DDL | 许可检查、试连 |
 | 受管 Redis | 库编号，默认 `0` | 读、写 | 许可检查、试连 |
@@ -78,7 +78,7 @@ Java 进程从仓库外启动时，Komo 还会按 `-jar` 指向的文件定位�
 
 首次启动新版时，Komo 自动将原有连接和授权登记原地转换为 AES-GCM 密文，校验后再替换原文件。登记保存在本机用户的 Application Support（目录权限 0700，记录权限 0600）。加密密钥和数据库凭据分别存入不启用同步的本机钥匙串。请保留钥匙串中的登记密钥，旧版无法读取升级后的登记。可在应用内登记连接和授权。导入的原授权记录保留在本机，Komo 执行许可由当前授权决定。
 
-Codex 和其他支持本机 STDIO MCP 的 Agent 可通过 Komo 执行 PostgreSQL 只读查询。数据库授权详情可以复制包含连接代号、操作和口令的 JSON，供本机 `permit check` 判断读、写或 DDL 许可。MySQL 和 Redis 可用 `database_probe` 按读许可试连。
+Codex 和其他支持本机 STDIO MCP 的 Agent 可分别调用 `database_read`、`database_write`、`database_ddl`。PostgreSQL 三种操作独立授权，写入与 DDL 每次提交一条语句，详见[支持的 SQL 和提交回执](docs/AGENT_SETUP.md#postgresql-写入与-ddl)。数据库授权详情可以复制包含连接代号、操作和口令的 JSON，供本机 `permit check` 判断读、写或 DDL 许可。MySQL 和 Redis 可用 `database_probe` 按读许可试连。
 
 参见 [配置本机 Agent](docs/AGENT_SETUP.md)，按步骤完成注册、编写 Agent 规则、执行第一次查询并验证暂停。
 

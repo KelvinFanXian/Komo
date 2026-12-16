@@ -6,6 +6,7 @@ private enum ServiceRequest: Codable {
     case check(Data)
     case program(ProgramRequest)
     case probe(connection: String, purpose: String)
+    case mutation(MutationRequest)
     case databaseRead(connection: String, purpose: String, sql: String)
 }
 
@@ -23,6 +24,21 @@ struct PermitServiceClient {
         guard let code = reply["decision"] as? String else { throw IPC.unavailable }
         guard code == PermitDecision.allowed.rawValue else { throw DatabaseReadError(code) }
         return reply
+    }
+
+    func mutate(_ input: MutationRequest) throws -> [String: Any] {
+        let reply = try send(.mutation(input))
+        guard let code = reply["decision"] as? String else { throw DatabaseReadError("commit_unknown") }
+        guard code == "allowed" else { throw DatabaseReadError(code) }
+        guard reply["committed"] as? Bool == true, let command = reply["command"] as? String else {
+            throw DatabaseReadError("commit_unknown")
+        }
+        var result: [String: Any] = ["decision": code, "committed": true, "command": command]
+        if input.operation == .write {
+            guard let rows = reply["affectedRows"] as? Int, rows >= 0 else { throw DatabaseReadError("commit_unknown") }
+            result["affectedRows"] = rows
+        }
+        return result
     }
 
     func probe(connection: String, purpose: String) throws -> [String: Any] {
@@ -50,6 +66,7 @@ struct PermitServiceClient {
     }
 
     private func send(_ request: ServiceRequest) throws -> [String: Any] {
+        var mutationSent = false
         do {
             try IPC.validate(directory)
             let fd = try IPC.socket()
@@ -58,11 +75,13 @@ struct PermitServiceClient {
             try IPC.address(directory) { Darwin.connect(fd, $0, $1) }
             try IPC.verifyPeer(fd)
             try IPC.write(JSONEncoder().encode(request), to: fd, limit: IPC.requestLimit)
+            if case .mutation = request { mutationSent = true }
             guard shutdown(fd, SHUT_WR) == 0,
                   let reply = try JSONSerialization.jsonObject(with: IPC.read(fd, limit: IPC.replyLimit))
                     as? [String: Any] else { throw IPC.unavailable }
             return reply
         } catch {
+            if mutationSent { throw DatabaseReadError("commit_unknown") }
             throw IPC.unavailable
         }
     }
@@ -88,6 +107,9 @@ final class PermitService {
          },
          probe: @escaping @Sendable (String, String) throws -> [String: Any] = {
              try DatabaseRead().probe(connection: $0, purpose: $1)
+         },
+         mutate: @escaping @Sendable (MutationRequest) throws -> [String: Any] = {
+             try DatabaseRead().mutate($0)
          },
          read: @escaping @Sendable (String, String, String) throws -> [String: Any] = {
              try DatabaseRead().run(connection: $0, purpose: $1, sql: $2)
@@ -136,6 +158,8 @@ final class PermitService {
                             reply = ["decision": check(input).rawValue]
                         case .probe(let alias, let purpose):
                             reply = try probe(alias, purpose)
+                        case .mutation(let input):
+                            reply = try mutate(input)
                         case .databaseRead(let alias, let purpose, let sql):
                             reply = try read(alias, purpose, sql)
                         }

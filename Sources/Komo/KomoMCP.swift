@@ -1,3 +1,4 @@
+import CoreFoundation
 import Darwin
 import Foundation
 
@@ -36,6 +37,45 @@ enum KomoMCP {
             ],
             "annotations": ["readOnlyHint": true, "openWorldHint": true]
         ]
+    }
+
+    private static func mutationSchema(write: Bool) -> [String: Any] {
+        var properties: [String: Any] = [
+            "connection": ["type": "string", "description": "Komo 连接代号"],
+            "purpose": ["type": "string", "description": "授权口令，省略时用 check"],
+            "sql": ["type": "string", "description": "单条 PostgreSQL 语句，最多 96 KiB。禁止多语句、子查询、RETURNING、事务命令或脚本。"]
+        ]
+        if write {
+            properties["expectedRows"] = ["type": "integer", "minimum": 0,
+                "description": "可选，实际影响行数不符时回滚"] as [String: Any]
+        }
+        return [
+            "name": write ? "database_write" : "database_ddl",
+            "description": write
+                ? "按写许可执行 PostgreSQL INSERT VALUES（含多行和 ON CONFLICT）、带 WHERE 的 UPDATE 或 DELETE。返回 committed 和 affectedRows。结果不明禁止重试。"
+                : "按 DDL 许可执行 PostgreSQL 建表、改表、删表、创建或删除索引、表列或索引注释。仅限明确授权的结构变更。结果不明禁止重试。",
+            "inputSchema": ["type": "object", "properties": properties, "required": ["connection", "sql"],
+                            "additionalProperties": false] as [String: Any],
+            "annotations": ["readOnlyHint": false, "destructiveHint": true,
+                            "idempotentHint": false, "openWorldHint": true]
+        ]
+    }
+
+    private static func mutationInput(_ arguments: [String: Any], write: Bool) throws -> MutationRequest {
+        var args = arguments
+        var expected: Int?
+        if let number = args.removeValue(forKey: "expectedRows") {
+            guard write, let value = number as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
+                  let rows = value as? Int, rows >= 0 else { throw DatabaseReadError("invalid_request") }
+            expected = rows
+        }
+        guard var fields = args as? [String: String],
+              let alias = fields.removeValue(forKey: "connection"), !alias.isEmpty,
+              let sql = fields.removeValue(forKey: "sql") else { throw DatabaseReadError("invalid_request") }
+        let operation: PermitOperation = write ? .write : .ddl
+        let purpose = fields.removeValue(forKey: "purpose") ?? operation.defaultPurpose
+        guard fields.isEmpty, !purpose.isEmpty else { throw DatabaseReadError("invalid_request") }
+        return MutationRequest(connection: alias, purpose: purpose, operation: operation, sql: sql, expectedRows: expected)
     }
 
     private static func programSchema(launch: Bool) -> [String: Any] {
@@ -101,6 +141,7 @@ enum KomoMCP {
 
     static func respond(_ data: Data, runQuery: (String, String, String) throws -> [String: Any],
                         probe: (String, String) throws -> [String: Any] = PermitServiceClient().probe,
+                        mutate: (MutationRequest) throws -> [String: Any] = PermitServiceClient().mutate,
                         program: (ProgramRequest) throws -> [String: Any] = PermitServiceClient().program,
                         upgradeReady: Bool = true) -> [String: Any]? {
         guard data.count <= 131_072, let decoded = try? JSONSerialization.jsonObject(with: data) else {
@@ -129,7 +170,7 @@ enum KomoMCP {
                     本机免密 Redis（仅 localhost、127.0.0.1、::1，排除代理和隧道）例外。Agent 可按用户要求直接免密访问，不查许可、不带认证、不跟随重定向。要求认证或目标不明时停止。
                     只用本机免密 Redis 的程序由 Agent 正常启动，无需 Komo 确认。核验项目配置时，该源保留 kind、config 和目标键名，省略 passwordEnv、connection 和单项 purpose。launchLocally=true 表示尚未启动，用户要求启动时按原方式运行。
                     以下规则适用于其他数据库。MySQL 和受管 Redis 仅在用户要求试连时用 database_probe，需要读许可。禁止用它执行查询。
-                    数据库访问先由运行中的本机 Komo 核验许可。PostgreSQL 只读使用 database_read。
+                    数据库访问先由运行中的本机 Komo 核验许可。PostgreSQL 只读使用 database_read，数据写入使用 database_write，结构变更使用 database_ddl。三者独立授权，每次只传一条语句。只有 committed=true 才算提交成功。commit_unknown 或响应中断时停止并核对结果，不自动重试。
                     Agent 通过程序访问时，仅在用户要求启动需要数据库的本机项目程序时用 program_run 传原启动参数和全部数据源的项目配置路径、字段名及密码变量名。只核验用 program_check。不得传连接值或凭据，不可用于直接查库。混合项目仍须声明全部数据源，每次注入密码需用户在 Komo 确认，取消、超时或结果不明时不要自动重试。
                     用户提供的口令原样传入 purpose。Agent 直接访问默认 check，通过程序访问默认 program。程序的实际权限由数据库账号决定。许可被拒绝或工具不可用时停止并说明原因。
                     收到 service_unavailable 时停止并请用户确认 Komo 正在运行。收到 mcp_update_failed 时停止并请用户检查应用安装是否完整。禁止直接读取登记文件、钥匙串或自行连接数据库。
@@ -140,7 +181,8 @@ enum KomoMCP {
         case "ping":
             result = [:]
         case "tools/list":
-            result = ["tools": [schema, probeSchema, programSchema(launch: false), programSchema(launch: true)]]
+            result = ["tools": [schema, probeSchema, mutationSchema(write: true), mutationSchema(write: false),
+                                programSchema(launch: false), programSchema(launch: true)]]
         case "tools/call":
             guard let name = parameters?["name"] as? String,
                   let arguments = parameters?["arguments"] as? [String: Any] else {
@@ -148,7 +190,10 @@ enum KomoMCP {
             }
             do {
                 guard upgradeReady else { throw DatabaseReadError("mcp_update_failed") }
-                if name == "program_check" || name == "program_run" {
+                if name == "database_write" || name == "database_ddl" {
+                    let input = try mutationInput(arguments, write: name == "database_write")
+                    result = toolResult(try mutate(input), isError: false)
+                } else if name == "program_check" || name == "program_run" {
                     let input = try JSONSerialization.data(withJSONObject: arguments)
                     let request = try ProgramRequest.decode(input, launch: name == "program_run")
                     result = toolResult(try program(request), isError: false)
