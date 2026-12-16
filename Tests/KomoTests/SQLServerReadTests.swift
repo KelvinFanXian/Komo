@@ -36,6 +36,55 @@ final class SQLServerReadTests: XCTestCase {
         return try ServerCertificate(file: url)
     }
 
+    func testPreviewOnlySendsEndpointAndLeavesRegistrationUnchanged() async throws {
+        let pin = try fixtureCertificate()
+        let script = root.appending(path: "preview")
+        try """
+        #!/bin/sh
+        test "$1" = "--certificate-preview" && test "$#" = 1 || exit 1
+        read -r request
+        printf '%s' "$request" > request.json
+        echo '{"decision":"preview","certificate":"\(pin.der.base64EncodedString())"}'
+        """.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+        let worker = SQLServerRead(executable: script)
+        var target = registry.connections[0].target
+        let original = registry.revision
+        for (address, host, port) in [("example.invalid", "example.invalid", 1433),
+                                      ("[::1]:11433", "::1", 11433)] {
+            target.address = address
+            let result = try await worker.fetchCertificate(for: target)
+            XCTAssertEqual(result.der, pin.der)
+            let input = try Data(contentsOf: root.appending(path: "request.json"))
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: input) as? [String: Any])
+            XCTAssertEqual(Set(request.keys), ["host", "port"])
+            XCTAssertEqual(request["host"] as? String, host)
+            XCTAssertEqual(request["port"] as? Int, port)
+        }
+        let saved = try file.load()
+        XCTAssertEqual(saved.revision, original)
+        XCTAssertNil(saved.connections[0].serverCertificate)
+    }
+
+    func testPreviewRejectsInvalidTargetAndCertificate() async throws {
+        let script = root.appending(path: "invalid-preview")
+        try """
+        #!/bin/sh
+        read -r request
+        echo '{"decision":"preview","certificate":"YWJj"}'
+        """.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+        let worker = SQLServerRead(executable: script)
+        var target = registry.connections[0].target
+        for (kind, code) in [(ConnectionKind.sqlServer, "certificate_invalid"), (.postgresql, "incomplete_target")] {
+            target.kind = kind
+            do {
+                _ = try await worker.fetchCertificate(for: target)
+                XCTFail("Unexpected certificate")
+            } catch let error as DatabaseReadError { XCTAssertEqual(error.code, code) }
+        }
+    }
+
     func testImportSingleCertificateAndValidity() throws {
         let pin = try fixtureCertificate()
         let der = try ServerCertificate(data: pin.der)

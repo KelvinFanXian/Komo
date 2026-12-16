@@ -9,6 +9,11 @@ using var signal = PosixSignalRegistration.Create(PosixSignal.SIGTERM, ctx => {
     ctx.Cancel = true;
     stop.Cancel();
 });
+if (args is ["--certificate-preview"])
+{
+    await CertificatePreview.Run(Console.ReadLine() ?? "", stop.Token);
+    return;
+}
 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(18));
 using var both = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, timeout.Token);
 try

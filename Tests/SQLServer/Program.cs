@@ -90,4 +90,19 @@ foreach (var (socket, code) in new[] {
     (System.Net.Sockets.SocketError.NetworkUnreachable, "network_failed")
 }) Assert(ServerTls.Classify(new Exception("wrapper", new System.Net.Sockets.SocketException((int)socket)), false)
          == code, "network");
+var prelogin = Convert.FromHexString("00000B00060100110001FF10000000000001");
+PreloginStream.VerifyEncryption(prelogin);
+prelogin[^1] = 3;
+PreloginStream.VerifyEncryption(prelogin);
+foreach (var mode in new byte[] {0, 2, 255})
+{
+    prelogin[^1] = mode;
+    Reject(() => PreloginStream.VerifyEncryption(prelogin), "tls_not_supported");
+}
+foreach (var malformed in new[] { "", "0000", "00000B000601FFFF0001FF", "00000B00060100110002FF" })
+{
+    try { PreloginStream.VerifyEncryption(Convert.FromHexString(malformed)); }
+    catch (InvalidDataException) { continue; }
+    throw new Exception("Invalid PRELOGIN accepted");
+}
 Console.WriteLine("SQL Server offline checks passed");

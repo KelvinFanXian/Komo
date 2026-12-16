@@ -968,6 +968,25 @@ private struct ConnectionPermitEditor: View {
         _draft = State(initialValue: connection)
     }
 
+    private var canSavePinOnly: Bool {
+        !original.alias.isEmpty && draft.target == original.target && draft.alias == original.alias &&
+        draft.displayName == original.displayName && draft.serverCertificate == original.serverCertificate &&
+        secret.isEmpty && !removeCredential && canSave
+    }
+
+    private var pinSaver: ((Data) -> Void)? {
+        guard canSavePinOnly else { return nil }
+        return { der in savePin(der) }
+    }
+
+    private func savePin(_ der: Data) {
+        guard canSavePinOnly else { return }
+        var updated = original
+        updated.serverCertificate = der
+        errorMessage = nil
+        if onSave(updated, "", false) { dismiss() }
+    }
+
     private var canSave: Bool {
         guard draft.isValid else { return false }
         if draft.canAuthorize { return true }
@@ -1009,7 +1028,8 @@ private struct ConnectionPermitEditor: View {
                 }
             }
             if draft.target.kind == .sqlServer {
-                SQLServerTrustEditor(certificate: $draft.serverCertificate, target: draft.target)
+                SQLServerTrustEditor(certificate: $draft.serverCertificate, target: draft.target,
+                                     saveImmediately: pinSaver)
             }
             Section("本机钥匙串") {
                 SecureField("新凭据", text: $secret, prompt: Text("密码或令牌"))
@@ -1047,9 +1067,33 @@ private struct ConnectionPermitEditor: View {
 private struct SQLServerTrustEditor: View {
     @Binding var certificate: Data?
     let target: ConnectionTarget
+    let saveImmediately: ((Data) -> Void)?
     @State private var importing = false
     @State private var candidate: ServerCertificate?
     @State private var problem: String?
+    @State private var fetchID: UUID?
+    @State private var matched = false
+
+    private func fetch(_ id: UUID) async {
+        defer { if fetchID == id { fetchID = nil } }
+        do {
+            let result = try await SQLServerRead().fetchCertificate(for: target)
+            guard fetchID == id, !Task.isCancelled else { return }
+            if certificate == result.der { matched = true }
+            else { candidate = result }
+        } catch {
+            guard fetchID == id, !Task.isCancelled else { return }
+            switch (error as? DatabaseReadError)?.code {
+            case "tls_not_supported": problem = "服务器未同意加密，已停止获取。"
+            case "connection_timeout", "query_timeout": problem = "获取超时，请核对网络与服务状态。"
+            case "certificate_expired": problem = "服务器出示的证书已过期，无法信任。"
+            case "certificate_not_yet_valid": problem = "证书尚未生效，请核对本机时间。"
+            case "sqlserver_driver_unavailable": problem = "证书组件不可用，请检查 Komo 安装。"
+            case let code?: problem = SQLServerRead.guidance[code] ?? "无法获取证书，请检查目标与 TLS 配置。"
+            default: problem = "获取失败，未更改证书。"
+            }
+        }
+    }
 
     var body: some View {
         Section("SQL Server · TLS") {
@@ -1057,21 +1101,48 @@ private struct SQLServerTrustEditor: View {
                 Label(certificate == nil ? "系统验证" : "仅信任指定证书",
                       systemImage: certificate == nil ? "lock.shield" : "pin.fill")
                 Spacer()
-                if certificate != nil {
-                    Button("恢复系统验证") { certificate = nil; problem = nil }
-                }
-                Button(certificate == nil ? "导入服务器证书…" : "更换证书…") { importing = true }
+                if fetchID != nil {
+                    ProgressView().controlSize(.small)
+                    Button("取消获取") { fetchID = nil }
+                } else {
+                    Button("从服务器获取") {
+                        problem = nil
+                        matched = false
+                        fetchID = UUID()
+                    }
                     .disabled(!target.isComplete)
+                    .help("只获取服务器公钥证书，不登录数据库")
+                    Menu("更多") {
+                        Button("从文件导入…") { importing = true; matched = false }
+                            .disabled(!target.isComplete)
+                        if certificate != nil {
+                            Button("恢复系统验证") { certificate = nil; problem = nil; matched = false }
+                        }
+                    }.fixedSize()
+                }
+            }
+            if matched {
+                Label("服务器证书与当前证书一致", systemImage: "checkmark.circle")
+                    .font(.caption).foregroundStyle(.green)
             }
             if let certificate, let pin = try? ServerCertificate(data: certificate) {
                 details(pin)
             } else if certificate != nil {
                 Text("证书无效，读取已阻止。请重新导入。").foregroundStyle(.red)
             } else {
-                Text("默认验证证书链和主机名。内部或自签名证书可导入单张公钥证书，仅用于此连接的只读查询。")
+                Text("默认验证证书链和主机名。获取时只进行 TLS 握手，不发送账号、密码或 SQL。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if let problem { Text(problem).font(.caption).foregroundStyle(.red) }
+        }
+        .task(id: fetchID) {
+            if let fetchID { await fetch(fetchID) }
+        }
+        .onChange(of: target) {
+            fetchID = nil
+            candidate = nil
+            matched = false
+            problem = nil
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: ["cer", "crt", "der", "pem"].compactMap {
             UTType(filenameExtension: $0)
@@ -1091,16 +1162,40 @@ private struct SQLServerTrustEditor: View {
         .sheet(isPresented: Binding(get: { candidate != nil }, set: { if !$0 { candidate = nil } })) {
             if let pin = candidate {
                 VStack(alignment: .leading, spacing: 14) {
-                    Label("核对服务器证书", systemImage: "lock.shield").font(.headline)
+                    Label(certificate == nil ? "信任这台服务器的证书？" : "服务器证书已更换，请重新核对",
+                          systemImage: certificate == nil ? "lock.shield" : "exclamationmark.triangle")
+                        .font(.headline)
                     Text(target.address).textSelection(.enabled)
-                    details(pin)
-                    Text("请通过独立渠道与管理员核对 SHA-256 指纹。保存后，此连接将用证书精确匹配替代系统证书链和主机名验证。证书更换或到期后需重新核对。")
+                    if let certificate, let old = try? ServerCertificate(data: certificate) {
+                        HStack(alignment: .top, spacing: 16) {
+                            VStack(alignment: .leading) { Text("当前证书").bold(); details(old) }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Divider()
+                            VStack(alignment: .leading) { Text("新证书").bold(); details(pin) }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }.fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        details(pin)
+                    }
+                    Text("获取到证书不能单独证明服务器身份。请确认网络和目标可信，有疑问时通过独立渠道核对指纹。保存后仅此连接以证书精确匹配替代系统证书链和主机名验证。")
+                        .fixedSize(horizontal: false, vertical: true)
+                    if saveImmediately == nil {
+                        Text("确认后请在编辑页保存其他改动。").foregroundStyle(.secondary)
+                    }
                     HStack {
                         Spacer()
                         Button("取消", role: .cancel) { candidate = nil }.keyboardShortcut(.cancelAction)
-                        Button("已核对，使用此证书") { certificate = pin.der; candidate = nil }
+                        Button(saveImmediately == nil ? "使用此证书" : "信任并保存") {
+                            candidate = nil
+                            guard (try? pin.validate()) != nil else {
+                                problem = "证书不在有效期内，未保存。"
+                                return
+                            }
+                            if let saveImmediately { saveImmediately(pin.der) }
+                            else { certificate = pin.der }
+                        }
                     }
-                }.padding(24).frame(width: 490)
+                }.padding(24).frame(width: certificate == nil ? 490 : 600)
             }
         }
     }

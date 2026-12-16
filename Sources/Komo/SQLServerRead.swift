@@ -58,11 +58,11 @@ final class ReadCancellation: Sendable {
 
 struct SQLServerRead {
     static let guidance = [
-        "certificate_untrusted": "请管理员核对证书链。内部证书可在 Komo 编辑该连接，导入并独立核对服务器公钥证书。",
+        "certificate_untrusted": "证书链不受信任。在 Komo 编辑该连接，点「从服务器获取」并核对证书。",
         "certificate_name_mismatch": "请核对服务器证书中的主机名与目标，勿关闭校验。",
-        "certificate_invalid": "证书校验失败。请管理员核对证书链、主机名及有效期。内部证书可在 Komo 编辑连接时导入并核对。",
-        "certificate_mismatch": "固定证书校验失败。请管理员核实证书是否轮换，确认新指纹前停止连接。",
-        "certificate_expired": "固定的服务器证书已过期，请核对并导入新证书。",
+        "certificate_invalid": "证书校验失败。请管理员核对证书链、主机名及有效期。可在 Komo 编辑该连接，点「从服务器获取」核对证书。",
+        "certificate_mismatch": "固定证书校验失败。在 Komo 点「从服务器获取」对照新旧指纹，确认是否换证前停止连接。",
+        "certificate_expired": "固定的服务器证书已过期，请重新获取并核对新证书。",
         "certificate_not_yet_valid": "证书尚未生效，请核对有效期与本机时间。",
         "certificate_unavailable": "无法准备本机证书文件，请检查临时存储。",
         "tls_handshake_failed": "TLS 握手失败，请检查服务器加密配置与协议兼容性。",
@@ -75,27 +75,37 @@ struct SQLServerRead {
 
     var executable = Bundle.main.url(forResource: "KomoSql", withExtension: nil, subdirectory: "SQLServer")
 
-    func run(_ input: ReadRequest, target: ConnectionTarget, certificate: Data? = nil, password: () throws -> String,
-             validate: () throws -> Void, cancelled: () -> Bool) throws -> [String: Any] {
-        guard let executable else { throw DatabaseReadError("sqlserver_driver_unavailable") }
+    private func endpoint(_ target: ConnectionTarget) throws -> (String, Int) {
         guard let parts = URLComponents(string: "tcp://\(target.address)"), let host = parts.host,
-              target.isComplete, host.range(of: #"^[a-zA-Z0-9._-]+$|^\[[0-9a-fA-F:]+\]$"#,
+              target.kind == .sqlServer, target.isComplete, host.range(of: #"^[a-zA-Z0-9._-]+$|^\[[0-9a-fA-F:]+\]$"#,
                   options: .regularExpression) != nil else { throw DatabaseReadError("incomplete_target") }
-        let pin = try certificate.map { try ServerCertificate(data: $0) }
-        try pin?.validate()
-        let worker = Process()
-        worker.executableURL = executable
-        worker.currentDirectoryURL = executable.deletingLastPathComponent()
-        worker.environment = ["DOTNET_EnableDiagnostics": "0", "DOTNET_MULTILEVEL_LOOKUP": "0"]
-        let incoming = Pipe(), outgoing = Pipe()
-        worker.standardInput = incoming
-        worker.standardOutput = outgoing
-        worker.standardError = FileHandle.nullDevice
-        let writer = incoming.fileHandleForWriting
-        let reader = outgoing.fileHandleForReading
-        guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw DatabaseReadError("query_failed") }
-        do { try worker.run() } catch { throw DatabaseReadError("sqlserver_driver_unavailable") }
-        defer {
+        return (host, parts.port ?? 1433)
+    }
+
+    private final class Worker {
+        private let worker = Process()
+        private let writer: FileHandle
+        private let reader: FileHandle
+        private let deadline: TimeInterval
+
+        init(_ executable: URL?, preview: Bool) throws {
+            guard let executable else { throw DatabaseReadError("sqlserver_driver_unavailable") }
+            deadline = ProcessInfo.processInfo.systemUptime + (preview ? 10 : 21)
+            worker.executableURL = executable
+            if preview { worker.arguments = ["--certificate-preview"] }
+            worker.currentDirectoryURL = executable.deletingLastPathComponent()
+            worker.environment = ["DOTNET_EnableDiagnostics": "0", "DOTNET_MULTILEVEL_LOOKUP": "0"]
+            let incoming = Pipe(), outgoing = Pipe()
+            worker.standardInput = incoming
+            worker.standardOutput = outgoing
+            worker.standardError = FileHandle.nullDevice
+            writer = incoming.fileHandleForWriting
+            reader = outgoing.fileHandleForReading
+            guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw DatabaseReadError("query_failed") }
+            do { try worker.run() } catch { throw DatabaseReadError("sqlserver_driver_unavailable") }
+        }
+
+        deinit {
             try? writer.close()
             try? reader.close()
             if worker.isRunning { worker.terminate() }
@@ -104,8 +114,7 @@ struct SQLServerRead {
         func send(_ data: Data) throws {
             try writer.write(contentsOf: data + [10])
         }
-        let deadline = ProcessInfo.processInfo.systemUptime + 21
-        func line() throws -> Data {
+        func line(_ cancelled: () -> Bool) throws -> Data {
             var buffer = Data()
             var bytes = [UInt8](repeating: 0, count: 8192)
             while buffer.count <= 65_536 {
@@ -124,9 +133,37 @@ struct SQLServerRead {
             }
             throw DatabaseReadError("response_too_large")
         }
+    }
+
+    @concurrent
+    func fetchCertificate(for target: ConnectionTarget) async throws -> ServerCertificate {
+        try Task.checkCancellation()
+        let (host, port) = try endpoint(target)
+        let worker = try Worker(executable, preview: true)
+        try Task.checkCancellation()
+        let name = host.hasPrefix("[") ? String(host.dropFirst().dropLast()) : host
+        try worker.send(JSONSerialization.data(withJSONObject: ["host": name, "port": port]))
+        struct Preview: Decodable { let decision: String; let certificate: Data? }
+        let reply = try JSONDecoder().decode(Preview.self, from: worker.line { Task.isCancelled })
+        try Task.checkCancellation()
+        guard reply.decision == "preview", let der = reply.certificate else {
+            throw DatabaseReadError(reply.decision)
+        }
+        let pin = try ServerCertificate(data: der)
+        guard pin.der == der else { throw DatabaseReadError("certificate_invalid") }
+        try pin.validate()
+        return pin
+    }
+
+    func run(_ input: ReadRequest, target: ConnectionTarget, certificate: Data? = nil, password: () throws -> String,
+             validate: () throws -> Void, cancelled: () -> Bool) throws -> [String: Any] {
+        let (host, port) = try endpoint(target)
+        let pin = try certificate.map { try ServerCertificate(data: $0) }
+        try pin?.validate()
+        let worker = try Worker(executable, preview: false)
         struct Query: Encodable { let sql: String; let parameters: [ReadRequest.Parameter]; let pinned: Bool }
-        try send(JSONEncoder().encode(Query(sql: input.sql, parameters: input.parameters, pinned: pin != nil)))
-        var response = try line()
+        try worker.send(JSONEncoder().encode(Query(sql: input.sql, parameters: input.parameters, pinned: pin != nil)))
+        var response = try worker.line(cancelled)
         var authorized = false
         if response == Data("connect".utf8) || response == Data("connectPinned".utf8) {
             guard (pin != nil) == (response == Data("connectPinned".utf8)) else {
@@ -136,17 +173,17 @@ struct SQLServerRead {
             let secret = try password()
             try validate()
             var destination: [String: Any] = [
-                "host": host, "port": parts.port ?? 1433, "database": target.resource,
+                "host": host, "port": port, "database": target.resource,
                 "account": target.account, "password": secret
             ]
             if let pin { destination["certificate"] = pin.der.base64EncodedString() }
-            try send(JSONSerialization.data(withJSONObject: destination))
-            response = try line()
+            try worker.send(JSONSerialization.data(withJSONObject: destination))
+            response = try worker.line(cancelled)
             if response == Data("execute".utf8) {
                 try validate()
-                try send(Data("ok".utf8))
+                try worker.send(Data("ok".utf8))
                 authorized = true
-                response = try line()
+                response = try worker.line(cancelled)
             }
         }
         guard var page = try JSONSerialization.jsonObject(with: response) as? [String: Any],

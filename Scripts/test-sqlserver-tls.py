@@ -28,7 +28,7 @@ def generate(directory, name):
     return context, b64encode(der).decode()
 
 
-def handshake(conn, context):
+def handshake(conn, context, preview=False, fragmented=False):
     # SqlClient wraps TLS handshake records in TDS PRELOGIN frames.
     def receive():
         header = conn.recv(8, socket.MSG_WAITALL)
@@ -42,9 +42,14 @@ def handshake(conn, context):
         return data
 
     def send(data):
-        conn.sendall(struct.pack("!BBHHBB", 4, 1, len(data) + 8, 0, 1, 0) + data)
+        pieces = [data[:7], data[7:]] if fragmented else [data]
+        for i, part in enumerate(pieces, 1):
+            kind = 18 if fragmented else 4
+            conn.sendall(struct.pack("!BBHHBB", kind, int(i == len(pieces)), len(part) + 8, 0, i, 0) + part)
 
-    receive()
+    first = receive()
+    if preview:
+        assert first == bytes.fromhex("00 000b 0006 01 0011 0001 ff 100000000000 01")
     send(bytes.fromhex("00 000b 0006 01 0011 0001 ff 100000000000 01"))
     incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
     tls = context.wrap_bio(incoming, outgoing, server_side=True)
@@ -93,9 +98,41 @@ def check(context, pin, accepted):
             print("TLS accepted" if proceeded else result["decision"])
 
 
+def preview(context, expected_cert, fragmented=False):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.settimeout(9)
+        listener.listen(1)
+        with subprocess.Popen([WORKER, "--certificate-preview"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as worker:
+            worker.stdin.write(json.dumps(dict(host="127.0.0.1", port=listener.getsockname()[1])) + "\n")
+            worker.stdin.flush()
+            conn, _ = listener.accept()
+            with conn:
+                conn.settimeout(8)
+                if context:
+                    assert not handshake(conn, context, preview=True, fragmented=fragmented)
+                else:
+                    assert conn.recv(26, socket.MSG_WAITALL)[0] == 18
+                    payload = bytes.fromhex("00 000b 0006 01 0011 0001 ff 100000000000 02")
+                    conn.sendall(struct.pack("!BBHHBB", 4, 1, len(payload)+8, 0, 1, 0) + payload)
+                    assert not conn.recv(1)
+            result = json.loads(worker.stdout.readline())
+            assert worker.wait(timeout=8) == 0
+            if context:
+                assert result["decision"] == "preview", result["decision"]
+                assert set(result) == {"decision", "certificate"} and result["certificate"] == expected_cert
+            else:
+                assert result == {"decision": "tls_not_supported"}
+            print("preview verified without login:", result["decision"])
+
+
 with tempfile.TemporaryDirectory() as temp:
     context, first = generate(Path(temp), "first")
     changed, replacement = generate(Path(temp), "replacement")
+    preview(context, first)
+    preview(changed, replacement, fragmented=True)
+    preview(None, None)
     check(context, None, False)
     check(context, first, True)
     check(changed, first, False)
