@@ -136,6 +136,12 @@ final class KomoMCPTests: XCTestCase {
             let payload = try XCTUnwrap(result["structuredContent"] as? [String: Any])
             XCTAssertNotNil(payload["requestId"])
             XCTAssertEqual(payload["decision"] as? String, code)
+            if code == "no_valid_grant" {
+                let hint = try XCTUnwrap(payload["nextAction"] as? String)
+                XCTAssertTrue(hint.contains("禁止改换口令"))
+                XCTAssertFalse(hint.contains("创建"))
+                XCTAssertNil(payload["grantReviewIndexes"])
+            }
             XCTAssertEqual((payload["nextAction"] as? String)?.contains("升级 Komo") == true,
                            code.hasPrefix("unsupported_"))
         }

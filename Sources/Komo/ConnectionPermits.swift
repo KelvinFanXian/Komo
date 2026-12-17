@@ -66,6 +66,9 @@ private struct PermitPauseSettings: Codable {
 enum PermitOperation: String, CaseIterable, Codable, Identifiable {
     case read, write, ddl, program
 
+    var authorizationTitle: String { self == .program ? "程序授权" : "直接授权" }
+    var displayTitle: String { self == .program ? authorizationTitle : "\(authorizationTitle) · \(label)" }
+
     var defaultPurpose: String { self == .program ? "program" : "check" }
 
     var id: Self { self }
@@ -184,6 +187,7 @@ struct PermitGrant: Codable, Identifiable {
     let grantedAt: Date
     var revokedAt: Date?
     var pausedAt: Date?
+    var confirmedPrograms: [Data]?
 
     // Pausing blocks use, but the grant remains current for editing and revocation.
     var isPaused: Bool { pausedAt != nil }
@@ -505,11 +509,37 @@ struct PermitFile {
         return saved
     }
 
-    func save(_ registry: PermitRegistry) throws -> PermitRegistry {
+    // Confirmation metadata is owned by the desktop. Merge it under the same lock so
+    // a connection editor opened before the prompt cannot lose or restore a confirmation.
+    func rememberProgram(_ digest: Data, grants: Set<UUID>) throws {
+        try locked {
+            var current = try load()
+            let indices = current.grants.indices.filter { grants.contains(current.grants[$0].id) }
+            guard !grants.isEmpty, indices.count == grants.count else { throw PermitStorageError.staleEdit }
+            for index in indices {
+                let grant = current.grants[index]
+                guard grant.operation == .program, !grant.isPaused, grant.revokedAt == nil,
+                      grant.expiresAt > Date() else { throw PermitStorageError.staleEdit }
+                var entries = grant.confirmedPrograms ?? []
+                if !entries.contains(digest) { entries.append(digest) }
+                current.grants[index].confirmedPrograms = Array(entries.suffix(128))
+            }
+            try persist(JSONEncoder().encode(current), key: keys.key())
+        }
+    }
+
+    func save(_ registry: PermitRegistry, resetting confirmations: Set<UUID> = []) throws -> PermitRegistry {
         guard registry.isValid else { throw PermitStorageError.invalidData }
         return try locked {
-            guard try load().revision == registry.revision else { throw PermitStorageError.staleEdit }
+            let latest = try load()
+            guard latest.revision == registry.revision else { throw PermitStorageError.staleEdit }
             var saved = registry
+            let remembered = Dictionary(uniqueKeysWithValues: latest.grants.map { ($0.id, $0.confirmedPrograms) })
+            for index in saved.grants.indices {
+                let grant = saved.grants[index]
+                let keep = grant.operation == .program && grant.revokedAt == nil && !confirmations.contains(grant.id)
+                saved.grants[index].confirmedPrograms = keep ? (remembered[grant.id] ?? nil) : nil
+            }
             saved.version = PermitRegistry.currentVersion
             saved.revision = UUID()
             let key = try keys.prepare(legacy: nil)

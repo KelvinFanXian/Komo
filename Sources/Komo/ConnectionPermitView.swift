@@ -159,6 +159,65 @@ private struct ConnectionCardDrag: Codable, Equatable, Transferable {
     }
 }
 
+private struct AuthorizationGuide: View {
+    @Environment(\.dismiss) private var dismiss
+    private let terms = [
+        ("连接", "在 Komo 登记一次，Agent 只需指定连接代号。"),
+        ("直接授权", "盾牌入口。Komo 分别核验读、写、DDL 许可并执行操作。默认口令 check。"),
+        ("程序授权", "播放入口。程序复用已登记的连接，每次启动都核验所有受管数据源。默认口令 program。"),
+        ("许可", "授权产生的记录。读、写、DDL 和程序运行互不替代。"),
+        ("口令", "用于匹配许可的用途标识，与数据库密码分开。"),
+        ("预检", "只检查目标、许可和凭据登记，不取密码、不试连，也不启动程序。"),
+        ("启动确认", "首次允许程序接收资料。跨会话记住，相同启动不再弹窗，仍须每次验权。")
+    ]
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Text("授权说明").font(.title2.bold())
+                Spacer()
+                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            Divider()
+            ScrollView {
+                HStack(alignment: .top, spacing: 20) {
+                    VStack(spacing: 10) {
+                        Text("程序授权流程").font(.headline)
+                        if let diagram = NSImage(named: "ProgramAuthorization") {
+                            Image(nsImage: diagram).resizable().scaledToFit()
+                                .accessibilityLabel("每次启动都由 Komo 验权，首次确认后再复核。未通过则不启动。")
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
+                    }
+                    .frame(width: 330)
+                    VStack(alignment: .leading, spacing: 12) {
+                        Grid(alignment: .topLeading, horizontalSpacing: 14, verticalSpacing: 9) {
+                            GridRow { Text("术语"); Text("含义") }.font(.headline)
+                            ForEach(terms, id: \.0) { term in
+                                Divider()
+                                GridRow {
+                                    Text(term.0).fontWeight(.medium).fixedSize()
+                                    Text(term.1).fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                        Divider()
+                        Label("何时重新确认", systemImage: "hand.raised").font(.headline)
+                        Text("更换程序、入口脚本、参数、数据源或许可时，需要重新确认。可在连接卡片的「程序授权」中重置启动确认。")
+                        Text("暂停、过期或收回许可会阻止后续启动。已启动的程序仍可按账号权限运行。")
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.vertical, 6)
+                .padding(.trailing, 12)
+            }
+        }
+        .padding(20)
+        .frame(width: 800, height: 565)
+    }
+}
+
 struct ConnectionPermitView: View {
     @State private var registry = PermitRegistry()
     @State private var search = ""
@@ -170,6 +229,7 @@ struct ConnectionPermitView: View {
     @State private var testingGrant: UUID?
     @State private var probeMessage: String?
     @State private var showDiagnostics = false
+    @State private var showAuthorizationGuide = false
     @State private var pendingDelete: PermitConnection?
     @State private var pendingRevoke: RevokeRequest?
     @State private var errorMessage: String?
@@ -222,6 +282,7 @@ struct ConnectionPermitView: View {
                 }
             }
         }
+        .sheet(isPresented: $showAuthorizationGuide) { AuthorizationGuide() }
         .sheet(isPresented: $showDiagnostics) {
             DiagnosticLogView()
         }
@@ -275,6 +336,8 @@ struct ConnectionPermitView: View {
             TextField("搜索连接、数据库或类型", text: $search)
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 220)
+            Button("授权说明", systemImage: "questionmark.circle") { showAuthorizationGuide = true }
+                .help("查看程序授权流程和术语表")
             Button("诊断日志", systemImage: "list.bullet.rectangle") { showDiagnostics = true }
                 .help("查看本机数据库操作与拒绝原因")
             Button(registry.allPaused ? "取消全局暂停" : "暂停全部许可",
@@ -570,13 +633,13 @@ struct ConnectionPermitView: View {
                 verifiedPinID = nil
                 editor = .connection(connection)
             }
-            ActionIconButton(title: "授权 Agent 直接访问", symbol: "checkmark.shield",
+            ActionIconButton(title: "直接授权", symbol: "checkmark.shield",
                              tip: connection.canAuthorize ? nil : "补全连接资料后可授权") {
                 editor = .grant(GrantEdit(connection: connection))
             }
             .disabled(!connection.canAuthorize)
-            ActionIconButton(title: "授权 Agent 通过程序访问", symbol: "play.rectangle",
-                             tip: connection.canAuthorize ? "授权 Agent 通过程序访问 · 每次启动需确认" : "补全连接资料后可授权") {
+            ActionIconButton(title: "程序授权", symbol: "play.rectangle",
+                             tip: connection.canAuthorize ? "程序授权 · 首次启动确认，每次核验许可" : "补全连接资料后可授权") {
                 editor = .grant(GrantEdit(connection: connection, initialOperation: .program))
             }
             .disabled(!connection.canAuthorize)
@@ -624,7 +687,7 @@ struct ConnectionPermitView: View {
                 Image(systemName: operationSymbol(capability.operation))
                     .font(.system(size: 13, weight: .medium))
                 if capability.operation == .program {
-                    Text("程序").font(.caption.weight(.medium))
+                    Text(capability.operation.authorizationTitle).font(.caption.weight(.medium))
                 }
             }
             .padding(.horizontal, 9)
@@ -644,8 +707,8 @@ struct ConnectionPermitView: View {
             }
         }
         .buttonStyle(.plain)
-        .hoverTip("\(capability.label) · \(status.label)")
-        .accessibilityLabel(capability.label)
+        .hoverTip("\(capability.operation.displayTitle) · \(status.label)")
+        .accessibilityLabel(capability.operation.displayTitle)
         .accessibilityValue(status.label)
         .accessibilityHint(selected ? "收起授权详情" : "展开授权详情")
     }
@@ -664,10 +727,14 @@ struct ConnectionPermitView: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
                 if capability.operation == .program {
-                    Text("Agent 通过程序访问").fontWeight(.medium).foregroundStyle(Palette.ink)
-                    Label("每次启动确认", systemImage: "hand.raised").foregroundStyle(.secondary)
+                    Text(capability.operation.authorizationTitle).fontWeight(.medium).foregroundStyle(Palette.ink)
+                    Button("重置启动确认") {
+                        do { registry = try file.save(registry, resetting: Set(grants.map(\.id))) }
+                        catch { errorMessage = "重置失败，请重新打开连接许可后再试。" }
+                    }
+                    .help("使用此连接的程序下次启动时需重新确认，已启动的程序不受影响")
                 } else {
-                    Text(capability.label).fontWeight(.medium).foregroundStyle(Palette.ink)
+                    Text(capability.operation.displayTitle).fontWeight(.medium).foregroundStyle(Palette.ink)
                 }
                 Spacer()
                 if grants.count > 1 {
@@ -677,7 +744,7 @@ struct ConnectionPermitView: View {
                 }
             }
             if capability.operation == .program {
-                Text("程序使用数据库账号的实际权限。暂停或收回只影响后续启动。")
+                Text("首次启动确认，后续每次自动核验许可。暂停或收回只影响后续启动。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             ForEach(grants) { grant in
@@ -716,11 +783,11 @@ struct ConnectionPermitView: View {
                     Button("调整") {
                         editor = .grant(GrantEdit(connection: connection, original: grant))
                     }
-                    .accessibilityLabel("调整\(capability.label)授权 \(grant.purpose)")
+                    .accessibilityLabel("调整\(capability.operation.displayTitle) \(grant.purpose)")
                     Button("收回", role: .destructive) {
                         pendingRevoke = RevokeRequest(connection: connection, grants: [grant])
                     }
-                    .accessibilityLabel("收回\(capability.label)授权 \(grant.purpose)")
+                    .accessibilityLabel("收回\(capability.operation.displayTitle) \(grant.purpose)")
                 }
             }
         }
@@ -829,7 +896,7 @@ struct ConnectionPermitView: View {
 
         return HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(grant.operation.label).fontWeight(.medium)
+                Text(grant.operation.displayTitle).fontWeight(.medium)
                 Text(grant.purpose)
                 Text("授权于 \(grant.grantedAt.formatted())").foregroundStyle(.secondary)
                 Text("有效至 \(grant.expiresAt.formatted())").foregroundStyle(.secondary)
@@ -1280,22 +1347,22 @@ private struct ConnectionGrantEditor: View {
                     LabeledContent(connection.target.resourceLabel, value: connection.target.resource)
                     LabeledContent("数据库账号", value: connection.target.account)
                 } header: {
-                    Label("Agent 通过程序访问 · \(connection.alias)", systemImage: "play.rectangle")
+                    Label("\(operation.authorizationTitle) · \(connection.alias)", systemImage: "play.rectangle")
                 } footer: {
                     VStack(alignment: .leading, spacing: 5) {
-                        Label("每次启动都要在 Komo 确认，确认后才向程序注入密码。", systemImage: "hand.raised")
-                        Label("程序使用账号的实际权限。直接访问的开关对程序无效。只允许读取时，请使用只读账号。", systemImage: "key")
+                        Label("复用已登记的连接。程序首次启动由你确认，以后每次启动自动核验许可。", systemImage: "hand.raised")
+                        Label("程序使用账号的实际权限。直接授权不限制程序。只允许读取时，请使用只读账号。", systemImage: "key")
                     }
                     .font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            Section(operation == .program ? "程序运行许可" : "Agent 直接访问 · \(connection.alias)") {
+            Section(operation == .program ? "程序运行许可" : "\(operation.authorizationTitle) · \(connection.alias)") {
                 if operation != .program {
                     if let capability {
-                        LabeledContent("能力", value: capability.label)
+                        LabeledContent("许可类型", value: capability.label)
                     } else {
-                        Picker("能力", selection: $operation) {
+                        Picker("许可类型", selection: $operation) {
                             ForEach(connection.target.kind.directOperations) {
                                 Text($0.label).tag($0)
                             }
@@ -1319,7 +1386,7 @@ private struct ConnectionGrantEditor: View {
                     errorMessage = nil
                     dismiss()
                 }
-                Button(isEditing ? "保存调整" : (operation == .program ? "保存运行许可" : "保存授权")) {
+                Button(isEditing ? "保存调整" : "保存授权") {
                     errorMessage = nil
                     let current = grant
                     if current.isValid { onSave(current) }

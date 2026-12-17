@@ -55,11 +55,25 @@ def test_upgrade(root):
             } and replies[1] == {}
             assert replies[2]["serverInfo"]["version"] == version
             guidance = replies[2]["instructions"]
-            for phrase in ("固定脚本项目", "升级 Komo", "创建「程序」许可", "拒绝后切换通道"):
+            assert (app / "Contents/Resources/ProgramAuthorization.png").read_bytes() == (ROOT / "Resources/ProgramAuthorization.png").read_bytes()
+            assert "直接授权" in guidance and "程序授权" in guidance and "首次启动" in guidance
+            assert "逐次确认" not in guidance
+            for phrase in ("固定脚本项目", "升级 Komo", "创建「程序授权」", "拒绝后切换通道"):
                 assert phrase in guidance, phrase
             descriptions = {item["name"]: item["description"] for item in replies[0]["tools"]}
-            assert "sourceIndex" in descriptions["program_check"]
+            for tool in ("database_read", "database_write", "database_ddl"):
+                for phrase in ("首次查写前", "固定脚本项目", "program_check", "升级 Komo", "拒绝后切换通道"):
+                    assert phrase in descriptions[tool], (tool, phrase)
+            assert "program_check" in descriptions["database_probe"]
+            for phrase in ("sourceIndex", "全部阻塞项", "no_valid_grant", "创建「程序授权」", "原请求复检"):
+                assert phrase in descriptions["program_check"], phrase
+            assert "结果" in descriptions["program_run"]
             assert "program_check" in descriptions["program_run"]
+            for tool in replies[0]["tools"]:
+                if tool["name"] in ("program_check", "program_run"):
+                    source = tool["inputSchema"]["properties"]["sources"]["items"]
+                    assert "envPrefix" in source["properties"] and "config" not in source["required"]
+                    assert "不要求重填" in tool["description"]
             assert "EXCLUDED" in descriptions["database_write"]
             assert "ALTER SEQUENCE" in descriptions["database_ddl"]
             # No calls may be forwarded while a bundle is missing, invalid or misidentified.

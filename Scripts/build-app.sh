@@ -18,6 +18,7 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
 cp .build/release/Komo "$APP_DIR/Contents/MacOS/Komo"
 cp Resources/Info.plist "$APP_DIR/Contents/Info.plist"
+cp Resources/ProgramAuthorization.png "$APP_DIR/Contents/Resources/ProgramAuthorization.png"
 cp docs/AGENT_SETUP.md "$APP_DIR/Contents/Resources/AGENT_SETUP.md"
 DOTNET_BIN="dotnet"
 if [[ -x "$PROJECT_DIR/.build/dotnet/dotnet" ]]; then

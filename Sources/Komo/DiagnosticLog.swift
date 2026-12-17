@@ -12,8 +12,8 @@ enum DiagnosticAction: String, Codable, Sendable {
         case .databaseWrite: "数据库写入"
         case .databaseDDL: "数据库结构变更"
         case .databaseProbe: "数据库试连"
-        case .programCheck: "程序启动核验"
-        case .programRun: "程序启动"
+        case .programCheck: "程序授权预检"
+        case .programRun: "程序授权启动"
         case .invalidRequest: "无效请求"
         }
     }

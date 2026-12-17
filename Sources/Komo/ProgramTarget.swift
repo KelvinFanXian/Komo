@@ -3,7 +3,7 @@ import Foundation
 /// The client names configuration fields, never their values or a database password.
 struct ProgramSource: Codable {
     let kind: ConnectionKind
-    let config: String
+    var config: String?
     var accountKey: String?
     var passwordEnv: String?
     var urlKey: String?
@@ -12,29 +12,41 @@ struct ProgramSource: Codable {
     var resourceKey: String?
     var connection: String?
     var purpose: String?
+    var envPrefix: String?
+
+    var passwordVariable: String? { envPrefix.map { $0 + "_PASSWORD" } ?? passwordEnv }
+
+    // A registered source has no file target. Never infer this mode from a missing or broken file.
+    var isValidRegistrationRequest: Bool {
+        guard let envPrefix, envPrefix.wholeMatch(of: /KOMO_[A-Z][A-Z0-9_]{0,47}/) != nil,
+              let connection, !connection.isEmpty,
+              connection.rangeOfCharacter(from: .controlCharacters) == nil else { return false }
+        return [config, accountKey, passwordEnv, urlKey, hostKey, portKey, resourceKey].allSatisfy { $0 == nil }
+    }
 
     // An omitted password variable requests a local, credential-free Redis source.
     // Never fall back to this path after a managed connection is denied.
-    var requestsLocalRedis: Bool { kind == .redis && passwordEnv == nil }
+    var requestsLocalRedis: Bool { kind == .redis && envPrefix == nil && passwordEnv == nil }
 
     func target(in root: URL) throws -> ConnectionTarget {
         let invalid = DatabaseReadError("invalid_target_config")
+        guard let config, envPrefix == nil else { throw invalid }
         let file = root.appending(path: config).standardizedFileURL.resolvingSymlinksInPath()
         guard !config.isEmpty, !config.hasPrefix("/"), !config.utf8.contains(0),
               file.path.hasPrefix(root.path + "/"),
               let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
               info.isRegularFile == true, let size = info.fileSize, size <= 1_048_576,
               let text = try? String(contentsOf: file, encoding: .utf8) else { throw invalid }
-        let config = try TargetFields(text, file: file)
+        let fields = try TargetFields(text, file: file)
         func field(_ name: String) throws -> String {
             guard !["password", "passwd", "pwd", "secret", "token"].contains(where: name.lowercased().hasSuffix),
-                  let value = config.value(name), !value.isEmpty,
+                  let value = fields.value(name), !value.isEmpty,
                   !value.contains("$"), value.rangeOfCharacter(from: .controlCharacters) == nil else { throw invalid }
             return value
         }
         if requestsLocalRedis {
             guard connection == nil, purpose == nil, let key = urlKey ?? hostKey,
-                  !config.hasRedisAuthentication(near: key),
+                  !fields.hasRedisAuthentication(near: key),
                   try accountKey.map(field) ?? "default" == "default" else { throw invalid }
             let address: String
             let index: String
@@ -102,6 +114,16 @@ struct ProgramSource: Codable {
 }
 
 extension ConnectionTarget {
+    func programEnvironment(prefix: String) throws -> [String: String] {
+        guard isComplete, let locator = URLComponents(string: "db://" + address), let host = locator.host,
+              !host.isEmpty, !host.contains(where: \.isWhitespace),
+              [host, resource, account].allSatisfy({ $0.rangeOfCharacter(from: .controlCharacters) == nil })
+        else { throw DatabaseReadError("invalid_target_config") }
+        let name = host.hasPrefix("[") && host.hasSuffix("]") ? String(host.dropFirst().dropLast()) : host
+        return [prefix + "_HOST": name, prefix + "_PORT": String(locator.port ?? kind.defaultPort),
+                prefix + "_DATABASE": resource, prefix + "_USER": account]
+    }
+
     func matchesProgram(_ other: Self) -> Bool {
         guard kind == other.kind, isComplete, other.isComplete,
               account.utf8.elementsEqual(other.account.utf8), resource.utf8.elementsEqual(other.resource.utf8),

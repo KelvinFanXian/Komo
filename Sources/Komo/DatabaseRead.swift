@@ -14,6 +14,7 @@ struct DatabaseReadError: Error {
     var response: [String: Any] {
         var result: [String: Any] = ["decision": code]
         if !checks.isEmpty {
+            result.merge(ProgramSourceCheck.preflightGuidance(checks)) { current, _ in current }
             result["sources"] = checks.enumerated().map { index, check -> [String: Any] in
                 ["sourceIndex": index, "status": check.rawValue, "nextAction": check.nextAction]
             }

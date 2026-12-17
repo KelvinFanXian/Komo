@@ -59,6 +59,110 @@ final class ProgramLaunchTests: XCTestCase {
         return ProgramSource(kind: .redis, config: ".env", hostKey: "REDIS_HOST")
     }
 
+    func testRegisteredSourcesUseDesktopTargetsOnlyAfterConfirmation() throws {
+        let sources = [ProgramSource(kind: .postgresql, connection: "demo", envPrefix: "KOMO_LEFT"),
+                       ProgramSource(kind: .redis, connection: "cache", envPrefix: "KOMO_RIGHT")]
+        var input = ProgramRequest(directory: root.path, sources: sources)
+        let decoded = try ProgramRequest.decode(JSONEncoder().encode(input), launch: false)
+        XCTAssertFalse(sources[1].requestsLocalRedis)
+        let ready = try runner.perform(decoded)
+        XCTAssertEqual(Set(ready.keys), ["decision", "count"])
+        XCTAssertEqual(ready["count"] as? Int, 2)
+        XCTAssertEqual(approvals + reads, 0)
+        input.command = ["/usr/bin/true"]
+        request = input
+        denied("launch_not_confirmed", using: ProgramLaunch(database: runner.database, confirm: { _ in false }))
+        XCTAssertEqual(reads, 0)
+        let result = try runner.perform(input) { review, env in
+            XCTAssertTrue(review.mappings[0].contains("注入连接资料和密码"))
+            XCTAssertTrue(review.mappings[1].contains("KOMO_RIGHT_PASSWORD"))
+            XCTAssertEqual(env.count, 10)
+            XCTAssertEqual(env["KOMO_LEFT_HOST"], "localhost")
+            XCTAssertEqual(env["KOMO_LEFT_PORT"], "5432")
+            XCTAssertEqual(env["KOMO_LEFT_DATABASE"], "sample")
+            XCTAssertEqual(env["KOMO_LEFT_USER"], "reader")
+            XCTAssertEqual(env["KOMO_LEFT_PASSWORD"], self.registry.connections[0].credentialID?.uuidString)
+            XCTAssertEqual(env["KOMO_RIGHT_DATABASE"], "0")
+            XCTAssertEqual(env["KOMO_RIGHT_PORT"], "6379")
+            XCTAssertEqual(env["KOMO_RIGHT_PASSWORD"], self.registry.connections[1].credentialID?.uuidString)
+            return 42
+        }
+        XCTAssertEqual(approvals, 1)
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(Set(result.keys), ["decision", "pid"])
+    }
+
+    func testRegisteredTargetPreflightAndLaunchViaMCPAndIPC() throws {
+        registry.connections[0].target = ConnectionTarget(kind: .sqlServer, address: "[::1]:1444", resource: "fixture", account: "reader")
+        registry = try file.save(registry)
+        let store = try XCTUnwrap(file)
+        let client = PermitServiceClient(directory: root.appending(path: "sock").path)
+        let service = try PermitService(directory: client.directory, program: { input in
+            let database = DatabaseRead(file: store, credentialExists: { _ in true }, readCredential: { _ in "fake-key" })
+            return try ProgramLaunch(database: database, confirm: { _ in true }).perform(input) { _, env in
+                XCTAssertEqual(env["KOMO_SOURCE_HOST"], "::1")
+                XCTAssertEqual(env["KOMO_SOURCE_PORT"], "1444")
+                XCTAssertEqual(env["KOMO_SOURCE_PASSWORD"], "fake-key")
+                return 42
+            }
+        })
+        defer { withExtendedLifetime(service) {} }
+        for tool in ["program_check", "program_run"] {
+            var args: [String: Any] = ["directory": root.path, "sources": [
+                ["kind": "sqlServer", "connection": "demo", "envPrefix": "KOMO_SOURCE"]]]
+            if tool == "program_run" { args["command"] = ["/usr/bin/true"] }
+            let data = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 1,
+                "method": "tools/call", "params": ["name": tool, "arguments": args]])
+            let reply = KomoMCP.respond(data, runQuery: client.databaseRead, program: client.program)
+            let result = try XCTUnwrap(reply?["result"] as? [String: Any])
+            let payload = try XCTUnwrap(result["structuredContent"] as? [String: Any])
+            XCTAssertEqual(payload["decision"] as? String, "allowed")
+            XCTAssertEqual(Set(payload.keys), ["decision", tool == "program_run" ? "pid" : "count"])
+            let text = String(decoding: try JSONSerialization.data(withJSONObject: result), as: UTF8.self)
+            for value in ["demo", "KOMO_SOURCE", "1444", "::1", "reader", "fixture", "fake-key"] {
+                XCTAssertFalse(text.contains(value))
+            }
+        }
+    }
+
+    func testRegistrationNeverFallsBackOrOverwritesOtherVariables() throws {
+        var source = ProgramSource(kind: .postgresql, connection: "demo", envPrefix: "KOMO_LEFT")
+        let command = ["/usr/bin/true"]
+        func reject(_ sources: [ProgramSource], _ code: String = "invalid_request") {
+            request = ProgramRequest(directory: root.path, sources: sources, command: command)
+            denied(code)
+        }
+        reject([source, source])
+        var legacy = ProgramSource(kind: .postgresql, config: "app.yml", accountKey: "db.user", passwordEnv: "KOMO_LEFT_PASSWORD", urlKey: "db.url")
+        reject([source, legacy])
+        legacy.envPrefix = "KOMO_OTHER"
+        legacy.connection = "demo"
+        reject([legacy])
+        reject([ProgramSource(kind: .mysql, connection: "demo", envPrefix: "KOMO_LEFT")], "target_not_found")
+        reject([ProgramSource(kind: .postgresql, connection: "missing", envPrefix: "KOMO_LEFT")], "target_not_found")
+        reject([ProgramSource(kind: .redis, envPrefix: "KOMO_LEFT")])
+        for prefix in ["", "DYLD_IMAGE", "KOMO_X=", "KOMO_X\n", "KOMO_"] {
+            source.envPrefix = prefix
+            reject([source])
+        }
+        source.envPrefix = "KOMO_LEFT"
+        source.purpose = "wrong"
+        reject([source], "no_valid_grant")
+        XCTAssertEqual(approvals + reads, 0)
+    }
+
+    func testRegisteredSourceRechecksGrantAfterPrompt() throws {
+        request = ProgramRequest(directory: root.path, sources: [
+            ProgramSource(kind: .postgresql, connection: "demo", envPrefix: "KOMO_DB")
+        ], command: ["/usr/bin/true"])
+        denied("paused", using: ProgramLaunch(database: runner.database, confirm: { _ in
+            self.registry.grants[0].pausedAt = .now
+            _ = try? self.file.save(self.registry)
+            return true
+        }))
+        XCTAssertEqual(reads, 0)
+    }
+
     func testOnlyLocalRedisReturnsToCallerWithoutConfirmationOrCredentials() throws {
         registry.connections = []
         registry.grants = []
@@ -218,7 +322,7 @@ final class ProgramLaunchTests: XCTestCase {
         XCTAssertEqual(reads + approvals, 0)
     }
 
-    func testPreflightDoesNotPromptAndEachLaunchRequiresNewConfirmation() throws {
+    func testPreflightNeverPromptsAndRelaunchRechecksWithoutAnotherPrompt() throws {
         let command = request.command
         request.command = nil
         XCTAssertEqual(try runner.perform(request)["count"] as? Int, 2)
@@ -226,7 +330,7 @@ final class ProgramLaunchTests: XCTestCase {
         request.command = command
         denied("launch_not_confirmed", using: ProgramLaunch(database: runner.database, confirm: { _ in false }))
         XCTAssertEqual(reads, 0)
-        for expected in 1...2 {
+        for attempt in 1...2 {
             let result = try runner.perform(request) { review, env in
                 XCTAssertEqual(review.command, command)
                 XCTAssertEqual(review.mappings.count, 2)
@@ -234,9 +338,65 @@ final class ProgramLaunchTests: XCTestCase {
                 XCTAssertEqual(env["CACHE_PASSWORD"], self.registry.connections[1].credentialID?.uuidString)
                 return 42
             }
-            XCTAssertEqual(self.approvals, expected)
+            XCTAssertEqual(self.approvals, 1)
+            XCTAssertEqual(self.reads, 2 * attempt)
             XCTAssertEqual(Set(result.keys), ["decision", "pid"])
         }
+    }
+
+    func testRememberedProgramIsBoundToScriptArgumentsAndCurrentGrants() throws {
+        let script = root.appending(path: "main.py")
+        try "original".write(to: script, atomically: true, encoding: .utf8)
+        request.command = ["/usr/bin/true", "main.py", "report"]
+        func run() throws { _ = try runner.perform(request) { _, _ in 1 } }
+        try run()
+        try run()
+        XCTAssertEqual(approvals, 1)
+        registry.grants[0].pausedAt = .now
+        registry = try file.save(registry)
+        denied("paused")
+        registry.grants[0].pausedAt = nil
+        registry = try file.save(registry)
+        try run()
+        XCTAssertEqual(approvals, 1)
+        try "changed".write(to: script, atomically: true, encoding: .utf8)
+        try run()
+        XCTAssertEqual(approvals, 2)
+        request.command?.append("--more")
+        try run()
+        XCTAssertEqual(approvals, 3)
+        registry = try file.save(registry, resetting: [registry.grants[0].id])
+        try run()
+        XCTAssertEqual(approvals, 4)
+        registry.grants[0].id = UUID()
+        registry = try file.save(registry)
+        try run()
+        XCTAssertEqual(approvals, 5)
+        registry.grants[1].revokedAt = .now
+        registry = try file.save(registry)
+        denied("no_valid_grant")
+        XCTAssertEqual(approvals, 5)
+    }
+
+    func testLaterMissingGrantsAreNotMaskedByFirstFailure() throws {
+        let summary = DatabaseReadError("paused", checks: [.paused, .ready, .grant, .localRedis, .grant, .credential]).response
+        XCTAssertEqual(summary["decision"] as? String, "paused")
+        XCTAssertEqual(summary["grantReviewIndexes"] as? [Int], [2, 4])
+        XCTAssertEqual(summary["otherBlockingIndexes"] as? [Int], [0, 5])
+        let action = try XCTUnwrap(summary["nextAction"] as? String)
+        for phrase in ["创建「程序授权」", "实际权限", "读写范围", "原请求", "program_check", "禁止启动"] {
+            XCTAssertTrue(action.contains(phrase))
+        }
+    }
+
+    func testOtherPreflightFailuresNeverSuggestNewProgramGrants() throws {
+        let checks: [ProgramSourceCheck] = [.ready, .localRedis, .disabled, .config, .missing, .ambiguous, .invalid, .credential, .paused]
+        let summary = DatabaseReadError("capability_disabled", checks: checks).response
+        XCTAssertEqual(summary["grantReviewIndexes"] as? [Int], [])
+        XCTAssertEqual(summary["otherBlockingIndexes"] as? [Int], Array(2...8))
+        XCTAssertFalse(try XCTUnwrap(summary["nextAction"] as? String).contains("创建"))
+        XCTAssertTrue(checks.allSatisfy { !$0.nextAction.contains("创建") })
+        XCTAssertNil(DatabaseReadError("no_valid_grant").response["grantReviewIndexes"])
     }
 
     func testPreflightReportsAllSourcesOverIPCWithoutDisclosingRegistration() throws {
@@ -262,7 +422,10 @@ final class ProgramLaunchTests: XCTestCase {
         let result = try XCTUnwrap(reply?["result"] as? [String: Any])
         XCTAssertEqual(result["isError"] as? Bool, true)
         let payload = try XCTUnwrap(result["structuredContent"] as? [String: Any])
-        XCTAssertEqual(Set(payload.keys), ["decision", "sources"])
+        XCTAssertEqual(Set(payload.keys), ["decision", "sources", "nextAction", "grantReviewIndexes", "otherBlockingIndexes"])
+        XCTAssertEqual(payload["grantReviewIndexes"] as? [Int], [0])
+        XCTAssertEqual(payload["otherBlockingIndexes"] as? [Int], [1])
+        XCTAssertTrue(try XCTUnwrap(payload["nextAction"] as? String).contains("保存授权"))
         XCTAssertEqual(payload["decision"] as? String, "no_valid_grant")
         let items = try XCTUnwrap(payload["sources"] as? [[String: Any]])
         XCTAssertEqual(items.compactMap { $0["sourceIndex"] as? Int }, [0, 1, 2])
@@ -425,6 +588,32 @@ final class ProgramLaunchTests: XCTestCase {
         XCTAssertEqual(try call("program_check", check)["decision"] as? String, "invalid_request")
         XCTAssertEqual(try call("database_read", ["connection":"fixture","sql":"SELECT 1"])["decision"] as? String, "allowed")
         XCTAssertEqual(try call("database_probe", ["connection":"fixture"])["connected"] as? Bool, true)
+    }
+
+    func testChildReceivesOnlyDeclaredVariablesForMixedModes() throws {
+        let script = root.appending(path: "mixed.sh")
+        try """
+        set -e
+        test "$KOMO_ORIGIN_HOST" = localhost
+        test "$KOMO_ORIGIN_PORT" = 5432
+        test "$KOMO_ORIGIN_USER" = reader
+        test "$KOMO_ORIGIN_DATABASE" = sample
+        test -n "$KOMO_ORIGIN_PASSWORD"
+        test -n "$CACHE_PASSWORD"
+        test -z "$CACHE_HOST"
+        test -z "$DB_PASSWORD"
+        touch verified
+        """.write(to: script, atomically: true, encoding: .utf8)
+        let input = ProgramRequest(directory: root.path, sources: [
+            ProgramSource(kind: .postgresql, connection: "demo", envPrefix: "KOMO_ORIGIN"),
+            request.sources[1], try localSource()
+        ], command: ["/bin/sh", script.path])
+        let result = try runner.perform(input)
+        XCTAssertNotNil(result["pid"])
+        let marker = root.appending(path: "verified").path
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: marker) { Thread.sleep(forTimeInterval: 0.01) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker))
+        XCTAssertEqual(reads, 2)
     }
 
     func testProgramRunsWithOnlyRequestedSyntheticSecrets() throws {

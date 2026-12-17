@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 import Synchronization
 
@@ -15,7 +16,7 @@ struct ProgramRequest: Codable {
               Set(object.keys).isSubset(of: ["directory", "sources", "purpose", "command"]),
               let sources = object["sources"] as? [[String: String]],
               sources.allSatisfy({ Set($0.keys).isSubset(of: [
-                  "kind", "config", "accountKey", "passwordEnv", "urlKey", "hostKey", "portKey",
+                  "kind", "config", "envPrefix", "accountKey", "passwordEnv", "urlKey", "hostKey", "portKey",
                   "resourceKey", "connection", "purpose"
               ]) }),
               !object.keys.contains("purpose") || object["purpose"] is String,
@@ -32,14 +33,15 @@ struct ProgramRequest: Codable {
                 !CharacterSet.controlCharacters.contains($0) && $0.properties.generalCategory != .format
             }
         }
-        let variables = sources.compactMap(\.passwordEnv)
+        let variables = sources.compactMap(\.passwordVariable)
         var isDirectory: ObjCBool = false
         guard directory.hasPrefix("/"), clean(directory),
               FileManager.default.fileExists(atPath: directory, isDirectory: &isDirectory), isDirectory.boolValue,
               (1...16).contains(sources.count),
               Set(variables).count == variables.count,
               sources.allSatisfy({ source in
-                  guard clean(source.config) else { return false }
+                  if source.envPrefix != nil { return source.isValidRegistrationRequest }
+                  guard let config = source.config, clean(config) else { return false }
                   if source.requestsLocalRedis { return source.connection == nil && source.purpose == nil }
                   guard let variable = source.passwordEnv, source.accountKey != nil else { return false }
                   return variable.wholeMatch(of: /[A-Za-z_][A-Za-z0-9_]{0,127}/) != nil &&
@@ -76,15 +78,31 @@ enum ProgramSourceCheck: String {
 
     var blocksLaunch: Bool { self != .ready && self != .localRedis }
 
+    // Keep the first failure as decision, but guide the caller even when a later source needs a grant.
+    static func preflightGuidance(_ checks: [Self]) -> [String: Any] {
+        let grants = checks.indices.filter { checks[$0] == .grant }
+        let other = checks.indices.filter { checks[$0].blocksLaunch && checks[$0] != .grant }
+        var action = "预检未通过，禁止启动、改换口令或切换通道。按原请求的 sourceIndex（从 0 开始）一次说明全部问题。"
+        if !grants.isEmpty {
+            action += "仅对 grantReviewIndexes 中的源，说明固定项目名称、用途、已知代号或源角色、读写范围和账号实际权限风险。已有程序授权先核对，不重复授权。直接授权不能替代程序授权。"
+            action += Self.grant.nextAction
+        }
+        if !other.isEmpty {
+            action += "对 otherBlockingIndexes 中的源逐项按 nextAction 处理，不要求新增许可。"
+        }
+        action += "用户确认处理后按原请求重新 program_check 全部数据源。"
+        return ["grantReviewIndexes": grants, "otherBlockingIndexes": other, "nextAction": action]
+    }
+
     var nextAction: String {
         switch self {
         case .ready: "无需补充许可"
-        case .localRedis: "本机免密 Redis，无需程序许可"
-        case .grant: "请用户在 Komo 核对程序口令及期限，缺少时为该连接创建「程序」许可，配置后重新预检"
+        case .localRedis: "本机免密 Redis，无需程序授权"
+        case .grant: "请用户在 Komo「连接许可」核对该连接的程序授权口令和有效期。确实缺少时点矩形播放图标创建「程序授权」，点「保存授权」。"
         case .paused: "请用户核对暂停状态"
         case .disabled: "请用户核对程序能力开关"
         case .credential: "请用户在 Komo 核对独立凭据"
-        case .config: "核对项目配置路径、字段和实际启动环境"
+        case .config: "核对配置路径、字段、环境或登记目标。不要索取连接值、让用户重复填写或改换模式重试"
         case .missing: "请用户核对目标与连接登记"
         case .ambiguous: "仅使用已确认的连接代号消除歧义"
         case .invalid: "核对请求字段，不猜测口令"
@@ -93,13 +111,14 @@ enum ProgramSourceCheck: String {
 }
 
 struct ProgramLaunch {
-    private enum Binding: Equatable {
+    private enum Binding: Equatable, Encodable {
         case localRedis(ConnectionTarget)
         case managed(Managed)
     }
 
-    private struct Managed: Equatable {
+    private struct Managed: Equatable, Encodable {
         let variable: String
+        let parameters: [String: String]
         let id: UUID
         let revision: UUID
         let credential: UUID
@@ -124,17 +143,22 @@ struct ProgramLaunch {
 
     private func resolve(_ request: ProgramRequest, root: URL) throws -> [Binding] {
         // Read project files before taking the authorization snapshot, including on both launch rechecks.
-        let targets = request.sources.map { source in Result { try source.target(in: root) } }
+        let targets = request.sources.map { source in
+            Result { source.envPrefix == nil ? try source.target(in: root) : nil }
+        }
         let registry = request.sources.allSatisfy(\.requestsLocalRedis) ? nil : try? database.file.load()
         let now = Date()
         func bind(_ index: Int) throws -> Binding {
             let source = request.sources[index]
             let target = try targets[index].get()
-            if source.requestsLocalRedis { return .localRedis(target) }
+            if source.requestsLocalRedis, let target { return .localRedis(target) }
             guard let registry else { throw DatabaseReadError("local_state_unavailable") }
-            guard let variable = source.passwordEnv else { throw DatabaseReadError("invalid_request") }
-            let matches = registry.connections.filter {
-                (source.connection == nil || $0.alias == source.connection) && $0.target.matchesProgram(target)
+            guard let variable = source.passwordVariable else { throw DatabaseReadError("invalid_request") }
+            let matches = registry.connections.filter { record in
+                if let target {
+                    return (source.connection == nil || record.alias == source.connection) && record.target.matchesProgram(target)
+                }
+                return source.envPrefix != nil && record.alias == source.connection && record.target.kind == source.kind
             }
             guard matches.count == 1, let record = matches.first else {
                 throw DatabaseReadError(matches.isEmpty ? "target_not_found" : "ambiguous_target")
@@ -146,7 +170,8 @@ struct ProgramLaunch {
             guard let id = record.credentialID, let grant = registry.grants.first(where: {
                 $0.operation == .program && $0.purpose == purpose && !$0.isPaused && $0.isCurrent(for: record, at: now)
             }) else { throw DatabaseReadError("no_valid_grant") }
-            return .managed(Managed(variable: variable, id: record.id, revision: record.targetRevision,
+            let parameters = try source.envPrefix.map { try record.target.programEnvironment(prefix: $0) } ?? [:]
+            return .managed(Managed(variable: variable, parameters: parameters, id: record.id, revision: record.targetRevision,
                                     credential: id, alias: record.alias, target: record.target, grant: grant.id))
         }
 
@@ -174,7 +199,28 @@ struct ProgramLaunch {
         guard stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
             throw DatabaseReadError("invalid_request")
         }
-        return "\(info.st_dev):\(info.st_ino):\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec)"
+        return "\(info.st_dev):\(info.st_ino):\(info.st_size):\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec):\(info.st_ctimespec.tv_sec):\(info.st_ctimespec.tv_nsec)"
+    }
+
+    private struct LaunchIdentity: Encodable {
+        let request: ProgramRequest
+        let bindings: [Binding]
+        let root: String
+        let files: [String: String]
+    }
+
+    private func fingerprint(_ request: ProgramRequest, _ bindings: [Binding], _ root: URL) throws -> Data {
+        guard let command = request.command else { throw DatabaseReadError("invalid_request") }
+        var files = [command[0]: try executableID(command[0])]
+        // Include the entry script or JAR, not just its interpreter. Never read argument file contents.
+        for argument in command.dropFirst() where !argument.hasPrefix("-") {
+            let path = URL(fileURLWithPath: argument, relativeTo: root).standardizedFileURL.path
+            if let identity = try? executableID(path) { files[path] = identity }
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let input = LaunchIdentity(request: request, bindings: bindings, root: root.path, files: files)
+        return Data(SHA256.hash(data: try encoder.encode(input)))
     }
 
     func perform(_ request: ProgramRequest,
@@ -187,21 +233,34 @@ struct ProgramLaunch {
             return ["decision": "allowed", "count": bindings.count, "launchLocally": true]
         }
         guard let command = request.command else { return ["decision": "allowed", "count": bindings.count] }
-        let executable = try executableID(command[0])
+        let identity = try fingerprint(request, bindings, root)
+        let grantIDs = Set(bindings.compactMap { binding -> UUID? in
+            if case .managed(let item) = binding { return item.grant }
+            return nil
+        })
+        func remembered() throws -> Bool {
+            guard let current = try? database.file.load() else { throw DatabaseReadError("local_state_unavailable") }
+            let approved = current.grants.filter { $0.confirmedPrograms?.contains(identity) == true }
+            return !grantIDs.isEmpty && grantIDs.isSubset(of: approved.map(\.id))
+        }
+        let alreadyConfirmed = try remembered()
         let mappings = zip(request.sources, bindings).map { source, binding in
             switch binding {
             case .localRedis(let target):
-                return "本机免密 Redis · \(target.address) · \(target.resource)\n\(source.config) · 不注入密码"
+                return "本机免密 Redis · \(target.address) · \(target.resource)\n\(source.config ?? "") · 不注入密码"
             case .managed(let item):
                 let target = item.target
-                return "\(item.alias) · \(target.kind.label) · \(target.address) · \(target.resource) · \(target.account)\n\(source.config) → \(item.variable)"
+                let origin = source.config ?? "Komo 登记 · 注入连接资料和密码"
+                let names = (item.parameters.keys.sorted() + [item.variable]).joined(separator: ", ")
+                return "\(item.alias) · \(target.kind.label) · \(target.address) · \(target.resource) · \(target.account)\n\(origin) → \(names)"
             }
         }
         let review = Review(command: command, directory: root.path, mappings: mappings)
-        guard confirm(review) else { throw DatabaseReadError("launch_not_confirmed") }
+        guard alreadyConfirmed || confirm(review) else { throw DatabaseReadError("launch_not_confirmed") }
         func revalidate() throws {
-            guard try request.validate() == root, try executableID(command[0]) == executable,
-                  try resolve(request, root: root) == bindings else {
+            guard try request.validate() == root, try fingerprint(request, bindings, root) == identity,
+                  try resolve(request, root: root) == bindings,
+                  try !alreadyConfirmed || remembered() else {
                 throw DatabaseReadError("target_changed")
             }
         }
@@ -210,9 +269,16 @@ struct ProgramLaunch {
         for case .managed(let binding) in bindings {
             guard let value = try? database.readCredential(binding.credential),
                   !value.isEmpty, !value.utf8.contains(0) else { throw DatabaseReadError("credential_unavailable") }
+            for (key, parameter) in binding.parameters { secrets[key] = parameter }
             secrets[binding.variable] = value
         }
         try revalidate()
+        if !alreadyConfirmed {
+            do { try database.file.rememberProgram(identity, grants: grantIDs) }
+            catch { throw DatabaseReadError("local_state_unavailable") }
+            try revalidate()
+            guard try remembered() else { throw DatabaseReadError("target_changed") }
+        }
         guard let pid = try? spawn(review, secrets), pid > 0 else { throw DatabaseReadError("launch_failed") }
         return ["decision": "allowed", "pid": pid]
     }
@@ -240,10 +306,10 @@ enum ProgramConfirmation {
     @MainActor
     static func makeAlert(_ review: ProgramLaunch.Review) -> NSAlert {
         let alert = NSAlert()
-        alert.messageText = "允许本次程序启动并接收数据库密码？"
-        alert.informativeText = "程序及子进程可读取密码。数据库账号决定实际权限，Komo 的读、写、DDL 开关不限制程序。只读请核对账号。暂停不终止已有进程。24 秒内未确认将取消。"
+        alert.messageText = "允许此程序使用所列连接并记住确认？"
+        alert.informativeText = "后续相同启动跨会话免确认，每次仍核验程序授权。程序及子进程可读取注入的资料，实际权限由数据库账号决定。可在程序授权中重置确认。24 秒内未确认将取消。"
         alert.addButton(withTitle: "取消").keyEquivalent = "\r"
-        alert.addButton(withTitle: "允许本次启动").keyEquivalent = ""
+        alert.addButton(withTitle: "确认并启动").keyEquivalent = ""
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 480, height: 204))
         scroll.hasVerticalScroller = true
         let details = NSTextView(frame: scroll.bounds)
