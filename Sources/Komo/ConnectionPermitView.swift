@@ -168,7 +168,7 @@ private struct AuthorizationGuide: View {
         ("许可", "授权产生的记录。读、写、DDL 和程序运行互不替代。"),
         ("口令", "用于匹配许可的用途标识，与数据库密码分开。"),
         ("预检", "只检查目标、许可和凭据登记，不取密码、不试连，也不启动程序。"),
-        ("启动确认", "首次允许程序接收资料。跨会话记住，相同启动不再弹窗，仍须每次验权。")
+        ("启动确认", "项目目录默认仅首次确认。含子目录及新增、修改的脚本，每次仍验权。")
     ]
 
     var body: some View {
@@ -203,7 +203,7 @@ private struct AuthorizationGuide: View {
                         }
                         Divider()
                         Label("何时重新确认", systemImage: "hand.raised").font(.headline)
-                        Text("更换程序、入口脚本、参数、数据源或许可时，需要重新确认。可在连接卡片的「程序授权」中重置启动确认。")
+                        Text("Python、Node 和 Ruby 项目可按目录信任。更换目录、运行时、数据源或授权范围需重新确认。其他程序按原命令确认。可在连接卡片的「程序授权」中重置启动确认。")
                         Text("暂停、过期或收回许可会阻止后续启动。已启动的程序仍可按账号权限运行。")
                             .foregroundStyle(.secondary)
                     }
@@ -744,7 +744,7 @@ struct ConnectionPermitView: View {
                 }
             }
             if capability.operation == .program {
-                Text("首次启动确认，后续每次自动核验许可。暂停或收回只影响后续启动。")
+                Text("同一项目范围默认仅首次确认，后续每次自动验权。暂停或收回只影响后续启动。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             ForEach(grants) { grant in
@@ -1350,7 +1350,7 @@ private struct ConnectionGrantEditor: View {
                     Label("\(operation.authorizationTitle) · \(connection.alias)", systemImage: "play.rectangle")
                 } footer: {
                     VStack(alignment: .leading, spacing: 5) {
-                        Label("复用已登记的连接。程序首次启动由你确认，以后每次启动自动核验许可。", systemImage: "hand.raised")
+                        Label("复用已登记的连接。项目目录仅首次确认，含子目录及新增、修改的脚本，每次启动仍验权。", systemImage: "hand.raised")
                         Label("程序使用账号的实际权限。直接授权不限制程序。只允许读取时，请使用只读账号。", systemImage: "key")
                     }
                     .font(.callout)

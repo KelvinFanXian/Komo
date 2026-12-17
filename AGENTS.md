@@ -35,3 +35,5 @@
 - 仅在用户明确要求修改 PostgreSQL 时，数据写入用 Komo MCP 的 `database_write`（写许可），表和索引等结构变更用 `database_ddl`（DDL 许可）。每次传 `connection`、`purpose`（默认 `check`）和单条 `sql`，由桌面端核验并在独立事务内执行。UPDATE、DELETE 必须限定 WHERE，能确定影响行数时给写入传 `expectedRows`。仅 `committed: true` 表示已提交。遇到 `commit_unknown`、中断或超时不得自动重试，先按读许可核对结果。工具缺失、拒绝或语法不支持时停止，禁止用其他工具、脚本或程序授权绕过。
 - 程序授权时，启动需要受管数据库的项目程序使用独立的 `program` 许可，默认口令 `program`。按[接入说明](docs/AGENT_SETUP.md#启动项目程序)使用 `program_check` 核验或 `program_run` 启动。登记模式仅传代号、类型和变量前缀，配置模式仅传项目配置路径、目标键名和密码变量名。每次启动都由 Komo 重新核验，首次启动由用户确认。禁止自动确认、借启动执行直接查库或输出环境。密码仅注入目标子进程，不进入 MCP 返回值、命令行参数、日志或仓库。
 - 使用合成登记、模拟凭据和临时项目测试。保留原有 MCP 工具及其调用方式，新增工具时同步核对升级测试和接入说明。
+
+- 项目目录授权默认仅首次确认。固定使用可信项目根目录、解释器及数据源，禁止逐文件申请或由 Agent 代为信任。只有用户要求启动时才调用 program_run。为独立任务提供非敏感 idempotencyKey。回执不明先查 program_status，按需查 program_history，禁止换键重跑。仅按用户要求用 program_cancel。退出状态不能替代业务回读。

@@ -51,7 +51,8 @@ def test_upgrade(root):
             replies = exchange(mcp, dict(id=2, method="tools/list"), dict(method="notifications/initialized"),
                                dict(id=3, method="ping"), hello)
             assert {item["name"] for item in replies[0]["tools"]} == {
-                "database_read", "database_probe", "database_write", "database_ddl", "program_check", "program_run"
+                "database_read", "database_probe", "database_write", "database_ddl", "program_check", "program_run",
+                "program_status", "program_history", "program_cancel"
             } and replies[1] == {}
             assert replies[2]["serverInfo"]["version"] == version
             guidance = replies[2]["instructions"]
@@ -68,6 +69,8 @@ def test_upgrade(root):
             for phrase in ("sourceIndex", "全部阻塞项", "no_valid_grant", "创建「程序授权」", "原请求复检"):
                 assert phrase in descriptions["program_check"], phrase
             assert "结果" in descriptions["program_run"]
+            assert "整个目录" in descriptions["program_run"]
+            assert "idempotencyKey" in descriptions["program_run"]
             assert "program_check" in descriptions["program_run"]
             for tool in replies[0]["tools"]:
                 if tool["name"] in ("program_check", "program_run"):

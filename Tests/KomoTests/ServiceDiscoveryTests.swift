@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import Komo
 
@@ -206,13 +207,25 @@ final class ServiceDiscoveryTests: XCTestCase {
         return value
     }
 
-    func testLiveServiceAtExpectedPortWhenRequested() throws {
+    @MainActor
+    func testLiveServiceAtExpectedPortWhenRequested() async throws {
         let value = try fixtureValue("KOMO_EXPECT_PORT")
         let port = try XCTUnwrap(Int(value))
         let expectedBranch = ProcessInfo.processInfo.environment["KOMO_EXPECT_BRANCH"]
         let services = try ServiceScanner.scan(rootFilter: nil)
         let service = try XCTUnwrap(services.first { $0.ports.contains(port) })
         if let expectedBranch { XCTAssertEqual(service.branch, expectedBranch) }
+        // Exercise the same grouping and visibility path without switching the user's active tab.
+        let store = MonitorStore()
+        await store.refresh()
+        XCTAssertTrue(store.groups.contains(service.group))
+        let row = try XCTUnwrap(store.services(in: service.group, matching: "").first { $0.pid == service.pid })
+        XCTAssertEqual(row.worktree, service.worktree)
+        XCTAssertEqual(row.runtime, service.runtime)
+        let view = NSHostingView(rootView: DashboardView().environmentObject(store))
+        view.frame = NSRect(x: 0, y: 0, width: 1080, height: 800)
+        view.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(view.fittingSize.height, 0)
         print("LIVE SERVICE \(port): \(service.worktree) # \(service.branch)")
     }
 

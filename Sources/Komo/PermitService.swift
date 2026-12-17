@@ -5,6 +5,7 @@ import Foundation
 private enum ServiceRequest: Codable {
     case check(Data)
     case program(ProgramRequest)
+    case programQuery(ProgramQuery)
     case probe(connection: String, purpose: String)
     case mutation(MutationRequest)
     case databaseRead(connection: String, purpose: String, sql: String)
@@ -14,6 +15,9 @@ private enum ServiceRequest: Codable {
         switch self {
         case .check: .permitCheck
         case .program(let request): request.command == nil ? .programCheck : .programRun
+        case .programQuery(.history): .programHistory
+        case .programQuery(.cancel): .programCancel
+        case .programQuery: .programStatus
         case .probe: .databaseProbe
         case .mutation(let input): input.operation == .write ? .databaseWrite : .databaseDDL
         case .databaseRead, .readPage: .databaseRead
@@ -71,6 +75,12 @@ struct PermitServiceClient {
     func program(_ request: ProgramRequest) throws -> [String: Any] {
         let reply = try send(.program(request))
         guard let code = reply["decision"] as? String else { throw IPC.unavailable }
+        if request.command != nil, reply["executionId"] != nil {
+            var record = try execution(reply)
+            guard record["result"] as? String == code else { throw IPC.unavailable }
+            record["decision"] = code
+            return record
+        }
         if let raw = reply["sourceDecisions"] {
             guard request.command == nil, let codes = raw as? [String], codes.count == request.sources.count,
                   (1...16).contains(codes.count) else { throw IPC.unavailable }
@@ -92,6 +102,36 @@ struct PermitServiceClient {
         }
         guard let count = reply["count"] as? Int, count == request.sources.count else { throw IPC.unavailable }
         return ["decision": code, "count": count]
+    }
+
+    private func execution(_ raw: [String: Any]) throws -> [String: Any] {
+        guard let id = raw["executionId"] as? String, UUID(uuidString: id) != nil,
+              let status = raw["status"] as? String, ProgramRuns.State(rawValue: status) != nil,
+              let result = raw["result"] as? String, result.wholeMatch(of: /[a-z_]{1,64}/) != nil else {
+            throw IPC.unavailable
+        }
+        var value: [String: Any] = ["executionId": id, "status": status, "result": result]
+        for key in ["createdAt", "updatedAt"] {
+            guard let date = raw[key] as? String, let parsed = try? Date(date, strategy: .iso8601) else { throw IPC.unavailable }
+            value[key] = parsed.ISO8601Format()
+        }
+        if let pid = raw["pid"] as? Int, pid > 0 { value["pid"] = pid }
+        if let code = raw["exitCode"] as? Int { value["exitCode"] = code }
+        if raw["replayed"] as? Bool == true { value["replayed"] = true }
+        return value
+    }
+
+    func programQuery(_ query: ProgramQuery) throws -> [String: Any] {
+        let reply = try send(.programQuery(query))
+        guard let code = reply["decision"] as? String else { throw IPC.unavailable }
+        guard code == "allowed" else { throw DatabaseReadError(code) }
+        if case .history(let limit) = query {
+            guard let entries = reply["executions"] as? [[String: Any]], entries.count <= limit else { throw IPC.unavailable }
+            return ["decision": code, "executions": try entries.map(execution)]
+        }
+        var result = try execution(reply)
+        result["decision"] = code
+        return result
     }
 
     private func send(_ request: ServiceRequest, cancellation: ReadCancellation? = nil) throws -> [String: Any] {
@@ -137,7 +177,10 @@ final class PermitService {
     init(directory: String = PermitService.directory,
          check: @escaping @Sendable (Data) -> PermitDecision = { PermitService.evaluate($0) },
          program: @escaping @Sendable (ProgramRequest) throws -> [String: Any] = {
-             try ProgramLaunch().perform($0)
+             try ProgramRuns.shared.run($0)
+         },
+         programQuery: @escaping @Sendable (ProgramQuery) throws -> [String: Any] = {
+             try ProgramRuns.shared.query($0)
          },
          probe: @escaping @Sendable (String, String) throws -> [String: Any] = {
              try DatabaseRead().probe(connection: $0, purpose: $1)
@@ -188,6 +231,8 @@ final class PermitService {
                     let reply: [String: Any]
                     do {
                         switch request {
+                        case .programQuery(let query):
+                            reply = try programQuery(query)
                         case .program(let request):
                             reply = try program(request)
                         case .check(let input):

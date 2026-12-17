@@ -719,3 +719,191 @@ final class ProgramLaunchTests: XCTestCase {
         XCTAssertEqual(reads + approvals, 0)
     }
 }
+
+extension ProgramLaunchTests {
+    private func projectFixture() throws {
+        try FileManager.default.createSymbolicLink(atPath: root.path + "/python3", withDestinationPath: "/usr/bin/true")
+        try "first".write(to: root.appending(path: "a.py"), atomically: true, encoding: .utf8)
+        request.command = [root.path + "/python3", "a.py"]
+        request.access = [.readOnly, .readWrite]
+        request.sessionID = UUID()
+    }
+
+    func testDirectoryConfirmedOnceAcrossNewFilesEditsBatchesAndSessions() throws {
+        try projectFixture()
+        func run() throws {
+            _ = try runner.perform(request) { review, _ in
+                XCTAssertTrue(review.project?.contains("新增或修改") == true)
+                return 1
+            }
+        }
+        try run()
+        try "edited".write(to: root.appending(path: "a.py"), atomically: true, encoding: .utf8)
+        try run()
+        try FileManager.default.createDirectory(at: root.appending(path: "scripts"), withIntermediateDirectories: false)
+        let script = root.appending(path: "scripts/b.py")
+        try "new".write(to: script, atomically: true, encoding: .utf8)
+        request.command = [root.path + "/python3", script.path, "--batch", "Batch-12", "--sha256", String(repeating: "a", count: 64)]
+        request.sessionID = UUID()
+        request.idempotencyKey = "next-run"
+        request.purpose = "program"
+        try run()
+        request.command = [root.path + "/python3", "scripts/b.py", "--batch=Batch-13", "--sha256=" + String(repeating: "b", count: 64)]
+        try run()
+        XCTAssertEqual(approvals, 1)
+        XCTAssertEqual(reads, 8)
+        registry.grants[0].pausedAt = .now
+        registry = try file.save(registry)
+        denied("paused")
+        XCTAssertEqual(reads, 8)
+        registry.grants[0].pausedAt = nil
+        registry = try file.save(registry)
+        request.access = [.readWrite, .readWrite]
+        try run()
+        XCTAssertEqual(approvals, 2)
+        registry = try file.save(registry, resetting: [registry.grants[0].id])
+        try run()
+        XCTAssertEqual(approvals, 3)
+    }
+
+    func testDirectoryScopeRejectsEscapesInlineCodeAndMalformedBatches() throws {
+        try projectFixture()
+        let python = root.path + "/python3"
+        try FileManager.default.createSymbolicLink(atPath: root.path + "/escape.py", withDestinationPath: "/usr/bin/true")
+        for args in [["escape.py"], ["../a.py"], ["a.py", "--batch", "../other"], ["a.py", "--sha256", "short"],
+                     ["a.py", "--out=/outside"], ["a.py", "--exec=run"], ["a.py", "foo;bar"]] {
+            request.command = [python] + args
+            denied("invalid_project_scope")
+        }
+        request.command = [python, "-c", "inline"]
+        denied("invalid_request")
+        XCTAssertEqual(approvals + reads, 0)
+    }
+
+    func testOnlyOneSessionAndOnceAreOptional() throws {
+        try projectFixture()
+        var count = 0
+        var mode = ProgramLaunch.Mode.session
+        let launch = ProgramLaunch(database: runner.database, choose: { _ in count += 1; return mode })
+        func run() throws { _ = try launch.perform(request) { _, _ in 1 } }
+        try run()
+        try run()
+        XCTAssertEqual(count, 1)
+        request.sessionID = UUID()
+        mode = .once
+        try run()
+        try run()
+        XCTAssertEqual(count, 3)
+    }
+
+    func testJournalPendingReplayCancellationAndUnknownAfterRestart() throws {
+        request.idempotencyKey = "fixture-wait"
+        let dir = root.appending(path: "runs")
+        let runs = ProgramRuns(directory: dir)
+        let launch = ProgramLaunch(database: runner.database, choose: { _ in
+            do {
+                let pending = try runs.run(self.request, launch: self.runner)
+                XCTAssertEqual(pending["replayed"] as? Bool, true)
+                XCTAssertEqual(pending["status"] as? String, "waiting")
+                let old = try ProgramRuns(directory: dir).query(.lookup("fixture-wait"))
+                XCTAssertEqual(old["status"] as? String, "unknown")
+                let id = try XCTUnwrap((pending["executionId"] as? String).flatMap(UUID.init(uuidString:)))
+                _ = try runs.query(.cancel(id))
+            } catch { XCTFail("query failed \(error)") }
+            return .grant
+        })
+        let cancelled = try runs.run(request, launch: launch)
+        XCTAssertEqual(cancelled["status"] as? String, "cancelled")
+        XCTAssertEqual(reads, 0)
+        XCTAssertNil(cancelled["pid"])
+    }
+
+    func testJournalStatusReplayConflictAndRedactedHistoryOverIPC() throws {
+        let dir = root.appending(path: "runs")
+        let runs = ProgramRuns(directory: dir)
+        request.idempotencyKey = "fixture-001"
+        let first = try runs.run(request, launch: runner)
+        let id = try XCTUnwrap(first["executionId"] as? String)
+        let client = PermitServiceClient(directory: root.appending(path: "service").path)
+        let service = try PermitService(directory: client.directory, programQuery: { query in
+            try runs.query(query).merging(["stdout":"not-for-mcp"]) { old, _ in old }
+        })
+        defer { withExtendedLifetime(service) {} }
+        func call(_ tool: String, _ args: [String: Any]) throws -> [String: Any] {
+            let data = try JSONSerialization.data(withJSONObject: ["jsonrpc":"2.0", "id":1,
+                "method":"tools/call", "params":["name":tool, "arguments":args]])
+            let reply = KomoMCP.respond(data, runQuery: client.databaseRead, probe: client.probe, programQuery: client.programQuery)
+            return try XCTUnwrap((reply?["result"] as? [String: Any])?["structuredContent"] as? [String: Any])
+        }
+        for _ in 0..<100 {
+            if try runs.query(.lookup("fixture-001"))["status"] as? String != "running" { break }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        let status = try call("program_status", ["executionId":id])
+        XCTAssertNil(status["stdout"])
+        XCTAssertEqual(status["status"] as? String, "succeeded")
+        XCTAssertEqual(try call("program_status", ["idempotencyKey":"fixture-001"])["executionId"] as? String, id)
+        XCTAssertEqual(try call("program_history", ["limit":0])["decision"] as? String, "invalid_request")
+        let history = try call("program_history", [:])["executions"] as? [[String: Any]]
+        XCTAssertEqual(history?.count, 1)
+        let stored = try String(contentsOf: dir.appending(path: "runs.json"), encoding: .utf8)
+        for text in [root.path, "fixture-001", "PASSWORD", "/usr/bin/true"] { XCTAssertFalse(stored.contains(text)) }
+        let restarted = ProgramRuns(directory: dir)
+        request.sessionID = UUID()
+        let replay = try restarted.run(request, launch: runner)
+        XCTAssertEqual(replay["replayed"] as? Bool, true)
+        XCTAssertEqual(replay["executionId"] as? String, id)
+        request.command = ["/usr/bin/false"]
+        XCTAssertThrowsError(try restarted.run(request, launch: runner)) {
+            XCTAssertEqual(($0 as? DatabaseReadError)?.code, "idempotency_conflict")
+        }
+        XCTAssertEqual(reads, 2)
+    }
+
+    func testCancelOnlyTheTrackedChild() throws {
+        let runs = ProgramRuns(directory: root.appending(path: "runs"))
+        request.command = ["/bin/sleep", "8"]
+        let result = try runs.run(request, launch: runner)
+        let id = try XCTUnwrap((result["executionId"] as? String).flatMap(UUID.init(uuidString:)))
+        _ = try runs.query(.cancel(id))
+        for _ in 0..<100 {
+            if try runs.query(.status(id))["status"] as? String == "cancelled" { break }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertEqual(try runs.query(.status(id))["status"] as? String, "cancelled")
+    }
+}
+
+extension ProgramLaunchTests {
+    @MainActor
+    func testProjectDialogDefaultsToPersistentDirectoryTrust() async throws {
+        _ = NSApplication.shared
+        let review = ProgramLaunch.Review(command: ["/demo/python3", "task.py"], directory: "/demo/project",
+            mappings: ["demo"], project: "含子目录", sessionAvailable: true)
+        let alert = ProgramConfirmation.makeAlert(review)
+        let modes = ProgramConfirmation.addModes(to: alert, review: review)
+        XCTAssertTrue(alert.messageText.contains("project"))
+        XCTAssertTrue(alert.informativeText.contains("含子目录"))
+        XCTAssertEqual(modes.numberOfItems, 3)
+        XCTAssertEqual(modes.indexOfSelectedItem, ProgramLaunch.Mode.grant.rawValue)
+        let stack = try XCTUnwrap(alert.accessoryView as? NSStackView)
+        let scroll = try XCTUnwrap(stack.arrangedSubviews.first as? NSScrollView)
+        XCTAssertTrue((scroll.documentView as? NSTextView)?.string.contains("/demo/project") == true)
+        XCTAssertGreaterThan(stack.fittingSize.height, 250)
+    }
+
+    func testDirectoryTrustDoesNotFollowAnotherProjectOrRuntime() throws {
+        try projectFixture()
+        let first = try ProjectScope.identity(command: request.command!, root: root)
+        let other = root.appending(path: "other", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+        try "new".write(to: other.appending(path: "a.py"), atomically: true, encoding: .utf8)
+        XCTAssertNotEqual(first, try ProjectScope.identity(command: request.command!, root: other))
+        _ = try runner.perform(request) { _, _ in 1 }
+        let second = root.path + "/python3.12"
+        try FileManager.default.createSymbolicLink(atPath: second, withDestinationPath: "/usr/bin/true")
+        request.command = [second, "a.py"]
+        _ = try runner.perform(request) { _, _ in 1 }
+        XCTAssertEqual(approvals, 2)
+    }
+}

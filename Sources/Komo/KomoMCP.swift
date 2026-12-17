@@ -90,6 +90,25 @@ enum KomoMCP {
         return MutationRequest(connection: alias, purpose: purpose, operation: operation, sql: sql, expectedRows: expected)
     }
 
+    private static let sessionID = UUID()
+    private static let batchGuide = "统一使用可信项目根目录作为 directory，脚本用目录内路径，无需逐文件确认。Python、Node 和 Ruby 脚本默认信任整个目录，含子目录和新增、修改的脚本。固定运行时、数据源及 access，批次号和摘要用 --batch、--sha256。独立运行指定唯一非敏感 idempotencyKey。回执不明先用 program_status 按键或 executionId 查询，再核对业务结果，禁止换键重跑。"
+
+    private static func querySchema(_ name: String, _ description: String) -> [String: Any] {
+        var props: [String: Any] = [:]
+        var required = [String]()
+        if name == "program_history" {
+            props["limit"] = ["type": "integer", "minimum": 1, "maximum": 100] as [String: Any]
+        } else {
+            props["executionId"] = ["type": "string", "format": "uuid"]
+            if name == "program_status" { props["idempotencyKey"] = ["type": "string"] }
+            else { required = ["executionId"] }
+        }
+        return ["name": name, "description": description,
+                "inputSchema": ["type": "object", "properties": props, "required": required,
+                                "additionalProperties": false] as [String: Any],
+                "annotations": ["readOnlyHint": name != "program_cancel", "destructiveHint": name == "program_cancel"]]
+    }
+
     private static func programSchema(launch: Bool) -> [String: Any] {
         func field(_ hint: String) -> [String: String] { ["type": "string", "description": hint] }
         let source: [String: Any] = [
@@ -119,13 +138,16 @@ enum KomoMCP {
             "sources": ["type": "array", "minItems": 1, "maxItems": 16, "items": source] as [String: Any]
         ]
         if launch {
+            properties["idempotencyKey"] = field("非敏感任务键，同键同请求只返回既有记录。")
+            properties["access"] = ["type": "array", "items": ["type": "string", "enum": ["readOnly", "readWrite"]] as [String: Any],
+                "description": "按 sources 顺序声明本项目用途，变化需确认。仅作范围提示，实际权限由数据库账号决定。"] as [String: Any]
             properties["command"] = ["type": "array", "items": ["type": "string"], "minItems": 1,
                 "description": "第一个元素是可执行文件绝对路径，其余逐个传参数。不得传密码、连接信息、内联脚本或 shell 命令。"] as [String: Any]
         }
         return [
             "name": launch ? "program_run" : "program_check",
             "description": launch
-                ? "仅在用户要求启动时运行已有本机项目。\(registeredSource)固定脚本项目须先通过 program_check，保持工作目录、全部数据源和口令不变，仅补原 command。启动时独立核验。仅本机免密 Redis 时返回 launchLocally=true，由 Agent 按原方式直接启动，Komo 未启动进程。其他情况首次启动确认，每次核验后按声明注入变量，返回 PID 仅表示进程已创建，须核对就绪状态或本次任务的输出、范围和结果。禁止临时脚本、数据库客户端或绕过拒绝。"
+                ? "仅在用户要求启动时运行已有本机项目。\(registeredSource)固定脚本项目须先通过 program_check，保持工作目录、全部数据源和口令不变，传原 command。\(batchGuide)启动时独立核验。仅本机免密 Redis 时返回 launchLocally=true，由 Agent 按原方式直接启动，Komo 未启动进程。其他情况首次启动确认，每次核验后按声明注入变量，返回 PID 仅表示进程已创建，须核对就绪状态或本次任务的输出、范围和结果。禁止临时脚本、数据库客户端或绕过拒绝。"
                 : "固定脚本项目先核实入口、环境、读写范围、密码注入和结果核对方式。\(registeredSource)预检全部数据源，不传 command，不试连、不取密码、不启动。\(preflight)全部通过且用户要求启动才用 program_run，首次启动确认，每次启动都由 Komo 重新核验。仅本机免密 Redis 时返回 launchLocally=true，无需 Komo 启动确认。",
             "inputSchema": ["type": "object", "additionalProperties": false, "properties": properties,
                             "required": launch ? ["directory", "sources", "command"] : ["directory", "sources"]] as [String: Any],
@@ -168,7 +190,7 @@ enum KomoMCP {
             let token = ReadCancellation()
             if message?["method"] as? String == "notifications/cancelled", let id = key(args?["requestId"]) {
                 pending.withLock { $0[id] }?.cancel()
-            } else if message?["method"] as? String == "tools/call", args?["name"] as? String == tool,
+            } else if message?["method"] as? String == "tools/call", [tool, "program_run"].contains(args?["name"] as? String ?? ""),
                       let id = key(message?["id"]) {
                 guard pending.withLock({ items in
                     guard items.count < 4, items[id] == nil else { return false }
@@ -197,6 +219,7 @@ enum KomoMCP {
                         probe: (String, String) throws -> [String: Any] = PermitServiceClient().probe,
                         mutate: (MutationRequest) throws -> [String: Any] = PermitServiceClient().mutate,
                         program: (ProgramRequest) throws -> [String: Any] = PermitServiceClient().program,
+                        programQuery: (ProgramQuery) throws -> [String: Any] = PermitServiceClient().programQuery,
                         upgradeReady: Bool = true) -> [String: Any]? {
         guard data.count <= 131_072, let decoded = try? JSONSerialization.jsonObject(with: data) else {
             return failure(id: NSNull(), code: -32700, message: "Parse error")
@@ -231,6 +254,7 @@ enum KomoMCP {
                     PostgreSQL 和 SQL Server 只读使用 database_read，每页由桌面端独立核验。SQL Server 只支持当前库只读查询，可绑定 parameters，检查 truncated，按稳定键翻页，不共享快照。仅 PostgreSQL 写入使用 database_write，结构变更使用 database_ddl。三者独立授权，每次只传一条语句。只有 committed=true 才算提交成功。commit_unknown 或响应中断时停止并核对结果，不自动重试。
                     全部预检通过也不等于已获启动指令。仅在用户要求启动时用 program_run，核对本次输出与范围。使用原启动参数和预检时的全部数据源。只核验用 program_check。不得传连接值或凭据，不可用于直接查库。混合项目仍须声明全部数据源，首次启动由用户在 Komo 确认。相同程序和范围跨会话免弹窗，每次启动仍须回到 Komo 核验许可，取消、超时或结果不明时不要自动重试。
                     SQL Server 返回证书错误时停止并按 nextAction 引导用户在 Komo 核对。只有用户可在桌面端指定证书。不要请求证书、指纹或私钥，不换口令或自动重试。
+                    \(batchGuide)
                     用户提供的口令原样传入 purpose。直接授权默认 check，程序授权默认 program。程序的实际权限由数据库账号决定。许可被拒绝或工具不可用时停止并说明原因。
                     收到 service_unavailable 时停止并请用户确认 Komo 正在运行。收到 mcp_update_failed 时停止并请用户检查应用安装是否完整。禁止直接读取登记文件、钥匙串或自行连接数据库。
                     其他数据库操作只可通过 Komo permit check 核对许可，未提供执行工具时停止。
@@ -241,7 +265,10 @@ enum KomoMCP {
             result = [:]
         case "tools/list":
             result = ["tools": [schema, probeSchema, mutationSchema(write: true), mutationSchema(write: false),
-                                programSchema(launch: false), programSchema(launch: true)]]
+                                programSchema(launch: false), programSchema(launch: true),
+                                querySchema("program_status", "用 executionId 或 idempotencyKey 二选一查询。进程成功不代表数据已提交。"),
+                                querySchema("program_history", "最近的执行记录，默认 20 条。只返回状态元数据。"),
+                                querySchema("program_cancel", "仅按用户要求取消指定执行，运行中请求终止直接子进程。不会回滚已提交数据。")]]
         case "tools/call":
             guard let name = parameters?["name"] as? String,
                   let arguments = parameters?["arguments"] as? [String: Any] else {
@@ -254,8 +281,12 @@ enum KomoMCP {
                     result = toolResult(try mutate(input), isError: false)
                 } else if name == "program_check" || name == "program_run" {
                     let input = try JSONSerialization.data(withJSONObject: arguments)
-                    let request = try ProgramRequest.decode(input, launch: name == "program_run")
-                    result = toolResult(try program(request), isError: false)
+                    var request = try ProgramRequest.decode(input, launch: name == "program_run")
+                    if request.command != nil { request.sessionID = sessionID }
+                    let reply = try program(request)
+                    result = toolResult(reply, isError: reply["decision"] as? String != "allowed")
+                } else if ["program_status", "program_history", "program_cancel"].contains(name) {
+                    result = toolResult(try programQuery(ProgramQuery(tool: name, arguments: arguments)), isError: false)
                 } else if name == tool {
                     let input = try ReadRequest(arguments)
                     do { result = toolResult(try runQuery(input), isError: false) }
@@ -286,6 +317,9 @@ enum KomoMCP {
 
     private static func toolResult(_ payload: [String: Any], isError: Bool) -> [String: Any] {
         var object = payload
+        if object["decision"] as? String == "idempotency_conflict" {
+            object["nextAction"] = "停止。用原键查询 program_status，核对原业务结果，不要换键重试。"
+        }
         if isError, let code = object["decision"] as? String,
            ["unsupported_statement", "unsupported_database"].contains(code) {
             object["nextAction"] = "停止并说明当前 MCP 不支持的操作。确需该能力时提示升级 Komo，不改用脚本或程序授权绕过。"

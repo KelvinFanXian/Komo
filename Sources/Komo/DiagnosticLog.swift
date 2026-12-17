@@ -3,7 +3,7 @@ import Foundation
 
 enum DiagnosticAction: String, Codable, Sendable {
     case permitCheck, databaseRead, databaseWrite, databaseDDL, databaseProbe
-    case programCheck, programRun, invalidRequest
+    case programCheck, programRun, programStatus, programHistory, programCancel, invalidRequest
 
     var label: String {
         switch self {
@@ -14,6 +14,9 @@ enum DiagnosticAction: String, Codable, Sendable {
         case .databaseProbe: "数据库试连"
         case .programCheck: "程序授权预检"
         case .programRun: "程序授权启动"
+        case .programStatus: "程序状态"
+        case .programHistory: "程序历史"
+        case .programCancel: "停止程序"
         case .invalidRequest: "无效请求"
         }
     }
@@ -99,6 +102,7 @@ struct DiagnosticEntry: Codable, Identifiable, Sendable {
         "invalid_query", "unsupported_database", "credential_unavailable", "connection_failed",
         "database_connection_failed", "database_query_failed", "postgres_driver_unavailable",
         "session_mismatch", "target_changed", "command_mismatch", "row_count_mismatch",
+        "idempotency_conflict", "invalid_project_scope", "execution_unknown", "execution_not_found", "launch_cancelled",
         "commit_failed", "commit_unknown", "launch_failed", "launch_not_confirmed",
         "invalid_target_config", "target_not_found", "ambiguous_target", "query_failed", "other_error", "invalid_parameters",
         "sqlserver_driver_unavailable", "unsupported_type", "read_scope_denied", "unsafe_permissions",
