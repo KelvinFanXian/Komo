@@ -6,7 +6,7 @@ import Synchronization
 enum KomoMCP {
     // Clients may show only the selected tool description, without initialize.instructions.
     private static let route = "跨库全量对账、批量迁移等更适合脚本时，首次查写前先找工作区已有的固定脚本项目。适用就先用 program_check 预检全部关系型数据源。无适用项目才保守使用数据库 MCP，能力不足时停止并提示升级 Komo。禁止临时写脚本、按口令选路径或在拒绝后切换通道。"
-    private static let registeredSource = "程序授权用 kind + connection + envPrefix 复用已登记的连接，不要求重填连接资料。PostgreSQL 的 Spring Boot 项目用 springBoot 对象，动态主源用 binding=dynamic、name=master、primary=true，标准单源用 binding=standard。不传 envPrefix 或 YAML。先核对 profile、全部生效源及旧配置覆盖。先核实代号、类型及程序接收的变量。仅支持旧配置的项目不自动切换，若需重复录入应说明适配缺口。"
+    private static let registeredSource = "程序授权用 kind + connection + envPrefix 复用已登记的连接，不要求重填连接资料。PostgreSQL 的 Spring Boot 项目用 springBoot 对象，动态主源用 binding=dynamic、name=master、primary=true，标准单源用 binding=standard。不传 envPrefix 或 YAML。先核实代号、类型及程序接收的变量。仅支持旧配置的项目不自动切换，若需重复录入应说明适配缺口。"
     private static let preflight = "按 sources[].sourceIndex（从 0 开始）一次说明全部阻塞项。仅对 no_valid_grant 主动说明程序、原因、源角色、读写范围和账号权限风险，请用户在 Komo 核对口令及期限，缺少时创建「程序授权」。已有程序授权先核对，不重复授权。其他问题按原因停止。用户确认处理后按原请求复检。"
     private static let tool = "database_read"
     private static let probeTool = "database_probe"
@@ -92,7 +92,7 @@ enum KomoMCP {
 
     private static let sessionID = UUID()
     private static let redisGuide = "程序中的所有 Redis 由项目自管，sources 和 access 不列 Redis，Komo 不核验、不注入 Redis 变量。仅用 Redis 时无需调用程序工具，按用户要求由项目自行启动。旧请求返回 launchLocally=true 表示 Komo 未启动进程。此规则不改变 Agent 直接访问 Redis 的许可要求。"
-    private static let batchGuide = "统一使用可信项目根目录作为 directory，脚本用目录内路径，无需逐文件确认。Python、Node、Ruby 脚本默认信任整个目录。Java 使用 java -jar。Java 按项目内 JAR 相对入口、运行时及审核参数分别确认，原入口重新构建复用确认，不接受配置覆盖。固定运行时、数据源及 access，批次号和摘要用 --batch、--sha256。独立运行指定唯一非敏感 idempotencyKey。回执不明先用 program_status 按键或 executionId 查询，再核对业务结果，禁止换键重跑。"
+    private static let batchGuide = "按项目目录和关系型连接授权。directory 固定为可信项目根目录。项目内可执行文件、Python、Node、Ruby 和 java -jar 默认信任整个目录，跨会话复用，不逐文件申请。保留项目启动配置，可传 --spring.config.additional-location=file:./config/local.yml。预检不验证命令，invalid_project_scope 是启动范围问题，不要重办授权。独立运行指定唯一非敏感 idempotencyKey。回执不明先用 program_status 按键或 executionId 查询，再核对业务结果，禁止换键重跑。"
 
     private static func querySchema(_ name: String, _ description: String) -> [String: Any] {
         var props: [String: Any] = [:]
@@ -275,7 +275,7 @@ enum KomoMCP {
         case "tools/list":
             result = ["tools": [schema, probeSchema, mutationSchema(write: true), mutationSchema(write: false),
                                 programSchema(launch: false), programSchema(launch: true),
-                                querySchema("program_status", "用 executionId 或 idempotencyKey 二选一查询。Java 的 listener 仅代表端口监听证据，另核实应用健康。进程成功不代表数据已提交。"),
+                                querySchema("program_status", "用 executionId 或 idempotencyKey 二选一查询。Java 启动异常可查看脱敏分类 startupFailure，listener 仅代表端口监听证据，另核实应用健康。进程成功不代表数据已提交。"),
                                 querySchema("program_history", "最近的执行记录，默认 20 条。只返回状态元数据。"),
                                 querySchema("program_cancel", "仅按用户要求取消指定执行，运行中请求终止直接子进程。不会回滚已提交数据。")]]
         case "tools/call":

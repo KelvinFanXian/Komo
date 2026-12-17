@@ -26,7 +26,7 @@ struct TrustedProject: Identifiable {
     }
     var lastUsed: Date? { confirmations.compactMap(\.lastUsed).max() }
     var scope: String {
-        if javaEntry != nil { return "Java 入口" }
+        if javaEntry != nil { return "旧版 Java 单入口" }
         let scopes = Set(confirmations.map(\.directoryScope))
         return scopes.count > 1 ? "项目目录及固定命令" : (scopes.contains(true) ? "项目目录" : "固定命令")
     }

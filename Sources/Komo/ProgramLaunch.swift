@@ -91,7 +91,7 @@ struct ProgramRequest: Codable {
                   command.dropFirst().allSatisfy({ argument in
                       let key = argument.prefix { $0 != "=" }.lowercased()
                       return !["password", "passwd", "pwd", "secret", "token"].contains(where: key.hasSuffix)
-                          && !argument.contains("://")
+                          && (!argument.contains("://") || argument.hasPrefix(SpringLocation.flag))
                   }),
                   FileManager.default.isExecutableFile(atPath: executable) else { throw invalid }
         }
@@ -270,44 +270,83 @@ struct ProgramLaunch {
         let projectPolicy: String?
     }
 
-    private func fingerprint(_ request: ProgramRequest, _ bindings: [Binding], _ root: URL) throws -> (digest: Data, summary: String?, entry: String?) {
+    // Directory consent persists across builds. The JAR and external files below
+    // are still pinned for the duration of one launch, including time spent in the dialog.
+    private struct Scope {
+        let digest: Data
+        let summary: String?
+        let entry: String?
+        let legacy: Data?
+        let overrides: [String: String]
+    }
+
+    private func fingerprint(_ request: ProgramRequest, _ bindings: [Binding], _ root: URL) throws -> Scope {
         guard let command = request.command else { throw DatabaseReadError("invalid_request") }
         var request = request
         request.idempotencyKey = nil
         request.sessionID = nil
         var files = [command[0]: try executableID(command[0])]
         let policy = try ProjectScope.identity(command: command, root: root)
-        if request.sources.contains(where: { $0.springBoot != nil }) {
-            // Command-line configuration can take precedence over injected credentials.
-            guard policy != nil, (command[0] as NSString).lastPathComponent == "java" else {
-                throw DatabaseReadError("invalid_project_scope")
-            }
+        let java = (command[0] as NSString).lastPathComponent == "java"
+        if command.contains(where: { $0.hasPrefix(SpringLocation.flag) }) && (!java || policy == nil) {
+            throw DatabaseReadError("invalid_spring_location")
+        }
+        if request.sources.contains(where: { $0.springBoot != nil }) && (!java || policy == nil) {
+            throw DatabaseReadError("invalid_project_scope")
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        func digest(_ input: ProgramRequest, policy: String?) throws -> Data {
+            let identity = LaunchIdentity(request: input, bindings: bindings, root: root.path, files: files, projectPolicy: policy)
+            return Data(SHA256.hash(data: try encoder.encode(identity)))
         }
         var summary: String?
         var javaEntry: String?
-        if policy != nil {
+        var legacy: Data?
+        var overrides = [String: String]()
+        if let policy {
             request.directory = root.path
             request.purpose = request.purpose ?? PermitOperation.program.defaultPurpose
             if (command[0] as NSString).lastPathComponent == "java", let jar = command.firstIndex(of: "-jar") {
                 let path = URL(fileURLWithPath: command[jar+1], relativeTo: root).standardizedFileURL.path
                 let entry = String(path.dropFirst(root.path.count + 1))
                 javaEntry = entry
-                request.command?[jar+1] = entry
-                summary = "仅信任此目录下的 \(entry)。同一入口重新构建后仍可取得凭据，请仅信任自己控制的项目。"
+                overrides = try SpringLocation.fingerprints(command: command, root: root)
+                if overrides.isEmpty, let old = policy.legacy {
+                    // A 0.5.10 confirmation can still match its exact command, never a different entry.
+                    request.command?[jar+1] = entry
+                    legacy = try digest(request, policy: old)
+                }
             } else {
                 request.command = [command[0]]
-                summary = "信任整个项目目录（含子目录）。新增或修改的脚本也能使用这些连接。"
+                if let old = policy.legacy { legacy = try digest(request, policy: old) }
             }
+            summary = "信任整个项目目录（含子目录）。新增或修改的程序也能使用这些连接。Redis 由项目自管。"
         } else {
             for argument in command.dropFirst() where !argument.hasPrefix("-") {
                 let path = URL(fileURLWithPath: argument, relativeTo: root).standardizedFileURL.path
                 if let identity = try? executableID(path) { files[path] = identity }
             }
         }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let input = LaunchIdentity(request: request, bindings: bindings, root: root.path, files: files, projectPolicy: policy)
-        return (Data(SHA256.hash(data: try encoder.encode(input))), summary, javaEntry)
+        guard let policy else {
+            return Scope(digest: try digest(request, policy: nil), summary: nil, entry: nil,
+                         legacy: nil, overrides: [:])
+        }
+
+        // Connection identity is independent of source ordering, variable names and framework.
+        // An executable outside the trusted tree cannot inherit trust just by changing its name.
+        let runtime = URL(fileURLWithPath: command[0]).resolvingSymlinksInPath().path
+        let external = runtime.hasPrefix(root.path + "/") ? "" : try executableID(runtime)
+        let connections = Set(bindings.enumerated().map { index, binding in
+            switch binding {
+            case .managed(let item):
+                return [item.id.uuidString, item.revision.uuidString, item.credential.uuidString,
+                        item.grant.uuidString, request.access?[index].rawValue ?? ""].joined(separator: ":")
+            }
+        }).sorted()
+        let key = ["directory-v2", root.path, policy.directory, external] + connections
+        return Scope(digest: Data(SHA256.hash(data: try encoder.encode(key))), summary: summary,
+                     entry: javaEntry, legacy: legacy, overrides: overrides)
     }
 
     func perform(_ request: ProgramRequest,
@@ -331,17 +370,15 @@ struct ProgramLaunch {
             let mapped: [ProgramIssue?] = request.sources.map { $0.kind == .redis ? nil : (issues.next() ?? nil) }
             throw DatabaseReadError(error.code, checks: original, issues: mapped)
         }
-        guard let command = managed.command else { return ["decision": "allowed", "count": request.sources.count] }
-        let request = managed
-        let (identity, summary, entry) = try fingerprint(request, bindings, root)
+        guard let originalCommand = managed.command else { return ["decision": "allowed", "count": request.sources.count] }
+        var request = managed
+        let command = try SpringLocation.normalized(originalCommand, root: root)
+        request.command = command
+        let scope = try fingerprint(request, bindings, root)
+        let (identity, summary, entry) = (scope.digest, scope.summary, scope.entry)
         let archive = entry.map { root.appending(path: $0) }
         let build = try archive.map { try executableID($0.path) }
-        func validateSpringArchive() throws {
-            if let archive, request.sources.contains(where: { $0.springBoot != nil }) {
-                try SpringGuard.validate(archive: archive, root: root, command: command, sources: request.sources)
-            }
-        }
-        try validateSpringArchive()
+        let executable = try executableID(command[0])
         let sessionIdentity = request.sessionID.map {
             Data(SHA256.hash(data: identity + Data((Self.desktop.uuidString + $0.uuidString).utf8)))
         }
@@ -350,7 +387,7 @@ struct ProgramLaunch {
         })
         func remembered() throws -> Data? {
             guard let current = try? database.file.load() else { throw DatabaseReadError("local_state_unavailable") }
-            return ([identity] + [sessionIdentity].compactMap { $0 }).first { digest in
+            return [identity, sessionIdentity, scope.legacy].compactMap { $0 }.first { digest in
                 let approved = current.grants.filter { $0.confirmedPrograms?.contains(digest) == true }
                 return !grantIDs.isEmpty && grantIDs.isSubset(of: approved.map(\.id))
             }
@@ -390,15 +427,16 @@ struct ProgramLaunch {
             throw DatabaseReadError("launch_not_confirmed", issues: [reason])
         }
         func revalidate() throws {
-            guard try request.validate() == root, try archive.map({ try executableID($0.path) }) == build,
-                  try fingerprint(request, bindings, root).digest == identity,
+            let latest = try fingerprint(request, bindings, root)
+            guard try request.validate() == root, try executableID(command[0]) == executable,
+                  try archive.map({ try executableID($0.path) }) == build,
+                  latest.digest == identity, latest.overrides == scope.overrides,
                   try resolve(request, root: root) == bindings,
                   try matched == nil || remembered() == matched else {
                 throw DatabaseReadError("target_changed")
             }
         }
         try revalidate()
-        if matched == nil { try validateSpringArchive() }
         var secrets = [String: String]()
         let spring = request.sources.compactMap(\.springBoot)
         var values = [String: [String: String]]()
@@ -419,7 +457,8 @@ struct ProgramLaunch {
         try revalidate()
         func trust(_ digest: Data) -> ProgramTrust {
             ProgramTrust(digest: digest, directory: root.path, directoryScope: summary != nil,
-                         sessionOnly: digest == sessionIdentity, javaEntry: entry, javaRuntime: entry == nil ? nil : command[0])
+                         sessionOnly: digest == sessionIdentity, javaEntry: digest == scope.legacy ? entry : nil,
+                         javaRuntime: digest == scope.legacy && entry != nil ? command[0] : nil)
         }
         if mode != .once {
             let digest: Data
@@ -430,10 +469,6 @@ struct ProgramLaunch {
             do { try database.file.rememberProgram(detail, grants: grantIDs) }
             catch { throw DatabaseReadError("local_state_unavailable") }
             matched = digest
-            try revalidate()
-        }
-        if archive != nil {
-            try validateSpringArchive()
             try revalidate()
         }
         guard let pid = try? spawn(review, secrets), pid > 0 else { throw DatabaseReadError("launch_failed") }
@@ -476,9 +511,6 @@ enum ProgramConfirmation {
         let alert = NSAlert()
         let project = URL(fileURLWithPath: review.directory).lastPathComponent
         alert.messageText = review.project == nil ? "允许此程序使用所列连接？" : "信任项目目录「\(project)」？"
-        if review.project != nil, (review.command[0] as NSString).lastPathComponent == "java" {
-            alert.messageText = "信任 Java 项目「\(project)」的此入口？"
-        }
         alert.informativeText = (review.project.map { $0 + "\n" } ?? "") + "每次启动仍核验授权。程序和子进程可读取凭据，实际权限由数据库账号决定，只读用途须使用只读账号。24 秒内未确认将取消。"
         alert.addButton(withTitle: "取消").keyEquivalent = "\r"
         alert.addButton(withTitle: "确认并启动").keyEquivalent = ""
@@ -489,9 +521,9 @@ enum ProgramConfirmation {
         details.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
         details.isVerticallyResizable = true
         details.textContainer?.widthTracksTextView = true
-        details.string = "工作目录\n\(review.directory)\n\n程序与参数\n" +
-            review.command.map { String(reflecting: $0) }.joined(separator: "\n") +
-            "\n\n数据源与注入变量\n" + review.mappings.joined(separator: "\n\n")
+        details.string = "项目目录\n\(review.directory)\n\n使用的连接\n" +
+            review.mappings.joined(separator: "\n\n") + "\n\n本次启动\n" +
+            review.command.map { String(reflecting: $0) }.joined(separator: "\n")
         scroll.documentView = details
         alert.accessoryView = scroll
         return alert
@@ -500,15 +532,14 @@ enum ProgramConfirmation {
     @MainActor
     static func addModes(to alert: NSAlert, review: ProgramLaunch.Review) -> NSPopUpButton {
         let mode = NSPopUpButton(frame: .zero)
-        mode.addItems(withTitles: ["仅首次确认（授权期内有效）", "本次会话免确认", "仅允许这一次"])
+        mode.addItems(withTitles: ["仅首次确认（跨会话，授权期内有效）", "仅本次 MCP 会话免确认", "仅允许这一次"])
         mode.autoenablesItems = false
         mode.selectItem(at: ProgramLaunch.Mode.grant.rawValue)
         mode.item(at: 1)?.isEnabled = review.sessionAvailable
         mode.toolTip = "会话指当前 MCP 进程与 Komo 桌面端均未重启。可在程序授权中重置。"
         if let scroll = alert.accessoryView {
             alert.accessoryView = nil
-            let label = review.project == nil ? "相同程序和参数" :
-                ((review.command[0] as NSString).lastPathComponent == "java" ? "项目内 JAR 入口" : "项目目录")
+            let label = review.project == nil ? "相同程序和参数" : "项目目录"
             let row = NSStackView(views: [NSTextField(labelWithString: label), mode])
             let stack = NSStackView(views: [scroll, row])
             stack.orientation = .vertical

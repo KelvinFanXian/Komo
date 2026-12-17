@@ -56,9 +56,9 @@ struct ProgramTrustList: View {
             .foregroundStyle(.secondary)
             if let entry = project.javaEntry {
                 Text("JAR  \(entry)").font(.caption.monospaced()).textSelection(.enabled)
-                ForEach(Set(project.confirmations.compactMap(\.javaRuntime)).sorted(), id: \.self) { runtime in
-                    Text("Java  \(runtime)").font(.caption.monospaced()).textSelection(.enabled)
-                }
+            }
+            ForEach(Set(project.confirmations.compactMap(\.javaRuntime)).sorted(), id: \.self) { runtime in
+                Text("Java  \(runtime)").font(.caption.monospaced()).textSelection(.enabled)
             }
             HStack(spacing: 16) {
                 Text("首次确认  " + (project.firstConfirmed?.formatted(date: .abbreviated, time: .shortened) ?? "旧版未记录"))

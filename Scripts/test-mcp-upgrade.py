@@ -70,7 +70,9 @@ def test_upgrade(root):
                 assert phrase in descriptions["program_check"], phrase
             assert "结果" in descriptions["program_run"]
             assert "java -jar" in descriptions["program_run"]
-            assert "整个目录" in descriptions["program_run"]
+            for phrase in ("整个目录", "跨会话复用", "additional-location", "项目目录和关系型连接"):
+                assert phrase in descriptions["program_run"], phrase
+            assert "startupFailure" in descriptions["program_status"]
             assert "idempotencyKey" in descriptions["program_run"]
             assert "program_check" in descriptions["program_run"]
             for tool in replies[0]["tools"]:

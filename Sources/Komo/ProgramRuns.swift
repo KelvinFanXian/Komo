@@ -45,6 +45,7 @@ final class ProgramRuns: @unchecked Sendable {
         var exitCode: Int32?
         var decision = "allowed"
         var issue: ProgramIssue?
+        var failure: JavaFailure?
         var buildDigest: Data?
         var updated = Date()
 
@@ -52,6 +53,7 @@ final class ProgramRuns: @unchecked Sendable {
             var result: [String: Any] = ["executionId": id.uuidString, "status": state.rawValue,
                 "createdAt": created.ISO8601Format(), "updatedAt": updated.ISO8601Format(), "result": decision]
             if let issue { result["reason"] = issue.rawValue }
+            if let failure { result["startupFailure"] = failure.rawValue }
             if let pid { result["pid"] = pid }
             if let exitCode { result["exitCode"] = exitCode }
             return result
@@ -191,14 +193,18 @@ final class ProgramRuns: @unchecked Sendable {
             })
             _ = try monitored.perform(request) { review, secrets in
                 let child = ProgramLaunch.prepare(review, secrets: secrets)
+                let diagnostics = review.buildDigest == nil ? nil : JavaDiagnostics(child)
                 child.terminationHandler = { [weak self] process in
-                    self?.finished(id, code: process.terminationStatus, exited: process.terminationReason == .exit)
+                    let failure = diagnostics?.finish()
+                    self?.finished(id, code: process.terminationStatus, exited: process.terminationReason == .exit,
+                                   failure: failure)
                 }
                 return try self.lock.withLock {
                     guard self.records.first(where: { $0.id == id })?.state == .checking else {
                         throw DatabaseReadError("launch_cancelled")
                     }
                     try child.run()
+                    diagnostics?.drain()
                     self.processes[id] = child
                     if let port = review.port, port > 0 { self.ports[id] = port }
                     self.change(id) {
@@ -233,12 +239,13 @@ final class ProgramRuns: @unchecked Sendable {
         }
     }
 
-    private func finished(_ id: UUID, code: Int32, exited: Bool) {
+    private func finished(_ id: UUID, code: Int32, exited: Bool, failure: JavaFailure?) {
         lock.withLock {
             ports[id] = nil
             processes[id] = nil
             change(id) {
                 $0.exitCode = code
+                if code != 0 && $0.state != .cancelling { $0.failure = failure }
                 $0.state = $0.state == .cancelling && !exited ? .cancelled : (exited && code == 0 ? .succeeded : .failed)
             }
         }

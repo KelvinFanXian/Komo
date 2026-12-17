@@ -203,7 +203,7 @@ private struct AuthorizationGuide: View {
                         }
                         Divider()
                         Label("何时重新确认", systemImage: "hand.raised").font(.headline)
-                        Text("Python、Node 和 Ruby 项目可按目录信任。更换目录、运行时、数据源或授权范围需重新确认。其他程序按原命令确认。可在连接卡片的「程序授权」中重置启动确认。")
+                        Text("同一项目目录使用相同连接，换脚本、JAR 或会话无需再确认。更换目录、外部运行时或授权范围需重新确认。无法定位项目入口时按命令确认。")
                         Text("暂停、过期或收回许可会阻止后续启动。已启动的程序仍可按账号权限运行。")
                             .foregroundStyle(.secondary)
                     }
@@ -768,7 +768,7 @@ struct ConnectionPermitView: View {
                 }
             }
             if capability.operation == .program {
-                Text("同一项目范围默认仅首次确认，后续每次自动验权。暂停或收回只影响后续启动。")
+                Text("按项目目录和连接首次确认，每次启动自动验权。Redis 由项目自管。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             ForEach(grants) { grant in

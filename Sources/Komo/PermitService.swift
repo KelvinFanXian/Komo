@@ -133,12 +133,27 @@ struct PermitServiceClient {
         }
         if raw["replayed"] as? Bool == true { value["replayed"] = true }
         if let reason = raw["reason"] as? String, ProgramIssue(rawValue: reason) != nil { value["reason"] = reason }
-        if result == "launch_not_confirmed" {
+        if let rawFailure = raw["startupFailure"] as? String, let failure = JavaFailure(rawValue: rawFailure) {
+            value["stage"] = "startup"
+            value["startupFailure"] = failure.rawValue
+            value["nextAction"] = failure.hint
+        }
+        if result == "invalid_spring_location" {
+            value["stage"] = "validation"
+            value["field"] = "command.spring.config.additional-location"
+            value["nextAction"] = "附加配置必须为项目内存在的普通 YAML 或 properties 文件。检查路径、链接及重复项，不要删除保护配置。"
+        } else if result == "invalid_project_scope" {
+            value["stage"] = "validation"
+            value["nextAction"] = "未进入确认。检查项目目录、程序入口和启动参数，不能靠重新授权解决。"
+        } else if result == "port_in_use" {
+            value["stage"] = "validation"
+            value["nextAction"] = JavaFailure.port.hint
+        } else if result == "launch_not_confirmed" {
             value["stage"] = "confirmation"
             value["nextAction"] = "未启动。确认用户意愿后才可再次发起，不自动重试。"
-        } else if ["spring_config_unverified", "undeclared_spring_source", "invalid_spring_binding", "invalid_project_scope"].contains(result) {
+        } else if result == "invalid_spring_binding" {
             value["stage"] = "validation"
-            value["nextAction"] = "核对 JDK、项目内 JAR、profile、配置覆盖与全部关系型源。无法静态核实时须由项目适配，禁止改换通道。"
+            value["nextAction"] = "核对登记连接和注入方式。动态源名称须唯一且指定一个主源。"
         }
         return value
     }

@@ -901,7 +901,7 @@ extension ProgramLaunchTests {
         XCTAssertNotEqual(first, try ProjectScope.identity(command: request.command!, root: other))
         _ = try runner.perform(request) { _, _ in 1 }
         let second = root.path + "/python3.12"
-        try FileManager.default.createSymbolicLink(atPath: second, withDestinationPath: "/usr/bin/true")
+        try FileManager.default.createSymbolicLink(atPath: second, withDestinationPath: "/usr/bin/false")
         request.command = [second, "a.py"]
         _ = try runner.perform(request) { _, _ in 1 }
         XCTAssertEqual(approvals, 2)
@@ -1062,7 +1062,7 @@ extension ProgramLaunchTests {
                                "-jar", entry, "--spring.profiles.active=\(profile)", "--server.address=127.0.0.1", "--server.port=0"]
             request.sessionID = UUID()
             _ = try runner.perform(request) { review, env in
-                XCTAssertTrue(review.project?.contains("入口") == true)
+                XCTAssertTrue(review.project?.contains("整个项目目录") == true)
                 XCTAssertTrue(review.mappings[0].contains("Spring Boot"))
                 XCTAssertEqual(Set(env.keys), ["SPRING_APPLICATION_JSON"])
                 let data = Data(try XCTUnwrap(env["SPRING_APPLICATION_JSON"]).utf8)
@@ -1086,15 +1086,17 @@ extension ProgramLaunchTests {
         try buildJar("other.jar")
         try start("other.jar")
         try start("other.jar", "local")
-        XCTAssertEqual(approvals, 3)
+        XCTAssertEqual(approvals, 1)
         registry = try file.load()
-        XCTAssertEqual(registry.grants[0].trustedProjects.count, 2)
-        let other = try XCTUnwrap(registry.grants[0].trustedProjects.first { $0.javaEntry == "other.jar" })
-        registry = try file.forgetProject(other, grantID: registry.grants[0].id)
+        XCTAssertEqual(registry.grants[0].trustedProjects.count, 1)
+        let project = try XCTUnwrap(registry.grants[0].trustedProjects.first)
+        XCTAssertNil(project.javaEntry)
+        XCTAssertNil(project.confirmations.first?.javaRuntime)
+        registry = try file.forgetProject(project, grantID: registry.grants[0].id)
         try start("first.jar")
-        XCTAssertEqual(approvals, 3)
+        XCTAssertEqual(approvals, 2)
         try start("other.jar")
-        XCTAssertEqual(approvals, 4)
+        XCTAssertEqual(approvals, 2)
         registry.grants[0].pausedAt = .now
         registry = try file.save(registry)
         denied("paused")
@@ -1129,14 +1131,9 @@ extension ProgramLaunchTests {
         XCTAssertEqual(approvals + reads, 0)
     }
 
-    func testUndeclaredSourceAndChangedJarDoNotReleaseSecrets() throws {
+    func testChangedJarDuringConfirmationDoesNotReleaseSecrets() throws {
         try springFixture()
         request.command = [java, "-jar", "first.jar"]
-        try buildJar("first.jar", yaml: "spring.datasource.dynamic.datasource.extra.url: ignored")
-        denied("undeclared_spring_source")
-        try buildJar("first.jar", yaml: "spring.datasource.hikari.jdbc-url: ignored")
-        denied("spring_config_unverified")
-        try buildJar("first.jar")
         denied("target_changed", using: ProgramLaunch(database: runner.database, confirm: { _ in
             try? self.buildJar("first.jar", yaml: "changed: true")
             return true
@@ -1173,8 +1170,6 @@ extension ProgramLaunchTests {
         let root = URL(fileURLWithPath: directory, isDirectory: true)
         let args = [java, "-jar", jar, "--spring.profiles.active=local"]
         _ = try XCTUnwrap(ProjectScope.identity(command: args, root: root))
-        let source = ProgramSource(kind: .postgresql, springBoot: SpringBinding(binding: .dynamic, name: "master", primary: true))
-        try SpringGuard.validate(archive: root.appending(path: jar), root: root, command: args, sources: [source])
     }
 
     func testPreflightIssueFieldsStayRedacted() throws {
@@ -1228,15 +1223,133 @@ extension ProgramLaunchTests {
         XCTAssertEqual(approvals + reads, 0)
     }
 
-    func testSpringGuardRejectsUnverifiableConfiguration() throws {
-        let master = SpringBinding(binding: .dynamic, name: "master", primary: true)
-        for yaml in ["spring.config.import: other", "spring.datasource.dynamic.datasource.extra.url: ignored",
-                     "spring.datasource.dynamic.datasource.master.hikari.jdbc-url: ignored",
-                     "spring.datasource.dynamic.datasource: {master: {}}", "spring.datasource.url: other",
-                     "spring.profiles.include: other", "spring.datasource.dynamic.datasource.other: {}"] {
-            XCTAssertThrowsError(try SpringGuard.inspect(yaml, yaml: true, profileSelected: true, bindings: [master]))
+    func testProjectExecutablesAndJarShareDirectoryButNeverTrustAnotherRoot() throws {
+        try springFixture()
+        request.command = [java, "-jar", "first.jar"]
+        request.sources = [ProgramSource(kind: .postgresql, connection: "demo", envPrefix: "KOMO_SOURCE")]
+        _ = try runner.perform(request) { _, _ in 1 }
+        let tool = root.appending(path: "worker")
+        try FileManager.default.copyItem(atPath: "/usr/bin/true", toPath: tool.path)
+        request.command = [tool.path]
+        _ = try runner.perform(request) { _, _ in 2 }
+        XCTAssertEqual(approvals, 1)
+        request.command = [tool.path, "--input=../outside"]
+        denied("invalid_project_scope")
+        XCTAssertEqual(reads, 2)
+    }
+
+    func testOnlyConnectionsIdentifyProjectAcrossMappingsAndRedis() throws {
+        try springFixture()
+        request.command = [java, "-jar", "first.jar", "--jobs.enabled=false"]
+        request.sources = [request.sources[0]]
+        try buildJar("first.jar", yaml: "spring.config.import: project.yml")
+        _ = try runner.perform(request) { _, _ in 1 }
+        request.sources = [ProgramSource(kind: .redis, config: "missing.yml"),
+                           ProgramSource(kind: .postgresql, connection: "demo", envPrefix: "KOMO_PROJECT")]
+        request.sessionID = UUID()
+        _ = try runner.perform(request) { _, env in
+            XCTAssertEqual(Set(env.keys), Set(["HOST","PORT","DATABASE","USER","PASSWORD"].map { "KOMO_PROJECT_" + $0 }))
+            return 2
         }
-        try SpringGuard.inspect("spring:\n  datasource:\n    dynamic:\n      datasource:\n        master:\n          url: old",
-                                yaml: true, profileSelected: true, bindings: [master])
+        XCTAssertEqual(approvals, 1)
+        request.sources.append(ProgramSource(kind: .mysql, connection: "cache", envPrefix: "KOMO_SECOND"))
+        _ = try runner.perform(request) { _, _ in 3 }
+        XCTAssertEqual(approvals, 2)
+        request.sources.reverse()
+        _ = try runner.perform(request) { _, _ in 4 }
+        XCTAssertEqual(approvals, 2)
+    }
+
+    func testDirectoryConsentSurvivesConfigProfileAndEntryChanges() throws {
+        try springFixture()
+        request.sources = [request.sources[0]]
+        let config = root.appending(path: "local.yml")
+        let options = root.appending(path: "switches.properties")
+        let content = "integration:\n  write-enabled: false\njobs:\n  enabled: false\n"
+        try content.write(to: config, atomically: true, encoding: .utf8)
+        try "jobs.enabled=false".write(to: options, atomically: true, encoding: .utf8)
+        func start(_ jar: String, _ location: String) throws {
+            request.command = [java, "-jar", jar, "--spring.profiles.active=local",
+                               "--server.address=127.0.0.1", "--server.port=0", SpringLocation.flag + location]
+            request.sessionID = UUID()
+            _ = try runner.perform(request) { review, env in
+                let first = try XCTUnwrap(review.command.last?.split(separator: ",").first)
+                XCTAssertEqual(String(first), SpringLocation.flag + "file:" + config.resolvingSymlinksInPath().path)
+                XCTAssertEqual(Set(env.keys), ["SPRING_APPLICATION_JSON"])
+                XCTAssertFalse(review.mappings.joined().contains("write-enabled"))
+                return 1
+            }
+        }
+        try start("first.jar", "optional:file:./local.yml")
+        try buildJar("second.jar")
+        try start("second.jar", config.absoluteString + ",file:switches.properties")
+        try (content + "feature: updated\n").write(to: config, atomically: true, encoding: .utf8)
+        try start("second.jar", "local.yml")
+        XCTAssertEqual(approvals, 1)
+        XCTAssertEqual(try String(contentsOf: config, encoding: .utf8), content + "feature: updated\n")
+        request.access = [.readWrite]
+        try start("second.jar", "file:" + config.path)
+        XCTAssertEqual(approvals, 2)
+        try "spring.datasource.dynamic.datasource.other.url: ignored".write(
+            to: root.appending(path: "local-local.yml"), atomically: true, encoding: .utf8)
+        try start("second.jar", "local.yml")
+        XCTAssertEqual(approvals, 2)
+        XCTAssertEqual(reads, 5)
+    }
+
+    func testSpringLocationRejectsEscapesAndUnverifiedFiles() throws {
+        try springFixture()
+        let file = root.appending(path: "sample.yml")
+        try "feature: disabled".write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(atPath: root.path + "/link.yml", withDestinationPath: file.path)
+        for location in ["file:../sample.yml", "file:/outside/file.yml", "https://invalid.invalid/file.yml",
+                         "classpath:sample.yml", "file://host/sample.yml", "file:link.yml", "optional:file:missing.yml",
+                         "file:sample.yml,file:./sample.yml", "file:*.yaml", "file:sample.yml;other", "file:.", "sample.yml,"] {
+            request.command = [java, "-jar", "first.jar", SpringLocation.flag + location]
+            denied("invalid_spring_location")
+        }
+        XCTAssertEqual(approvals + reads, 0)
+    }
+
+    func testConfigChangedDuringPromptAbortsBeforeSecrets() throws {
+        try springFixture()
+        let file = root.appending(path: "local.properties")
+        try "jobs.enabled=false".write(to: file, atomically: true, encoding: .utf8)
+        request.command = [java, "-jar", "first.jar", SpringLocation.flag + "local.properties"]
+        denied("target_changed", using: ProgramLaunch(database: runner.database, confirm: { _ in
+            try? "jobs.enabled=true".write(to: file, atomically: true, encoding: .utf8)
+            return true
+        }))
+        XCTAssertEqual(reads, 0)
+        XCTAssertTrue(try self.file.load().grants.allSatisfy { $0.trustedProjects.isEmpty })
+    }
+
+    func testJavaFailureOutputOnlyReturnsCategory() throws {
+        try springFixture()
+        let fixture = "#!/bin/sh\necho 'synthetic-private-text APPLICATION FAILED TO START' >&2\necho 'PortInUseException: synthetic-account' >&2\nexit 1\n"
+        try fixture.write(toFile: java, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: java)
+        request.command = [java, "-jar", "first.jar"]
+        request.idempotencyKey = "failure-fixture"
+        let folder = root.appending(path: "journal")
+        let runs = ProgramRuns(directory: folder)
+        _ = try runs.run(request, launch: runner)
+        let query = ProgramQuery.lookup("failure-fixture")
+        for _ in 0..<200 {
+            if try runs.query(query)["status"] as? String == "failed" { break }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        let client = PermitServiceClient(directory: root.appending(path: "socket").path)
+        let service = try PermitService(directory: client.directory, programQuery: { try runs.query($0) })
+        defer { withExtendedLifetime(service) {} }
+        let status = try client.programQuery(query)
+        XCTAssertEqual(status["status"] as? String, "failed")
+        XCTAssertEqual(status["stage"] as? String, "startup")
+        XCTAssertEqual(status["startupFailure"] as? String, "port")
+        let history = try String(contentsOf: folder.appending(path: "runs.json"), encoding: .utf8)
+        for secret in ["synthetic-private-text", "synthetic-account", "PortInUseException"] {
+            XCTAssertFalse(history.contains(secret))
+            XCTAssertFalse(String(describing: status).contains(secret))
+        }
     }
 }

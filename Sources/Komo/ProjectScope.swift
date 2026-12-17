@@ -6,8 +6,13 @@ import Foundation
 enum ProjectScope {
     enum Access: String, Codable, Sendable { case readOnly, readWrite }
 
-    static func identity(command: [String], root: URL) throws -> String? {
-        guard command.count >= 2 else { return nil }
+    struct Identity: Equatable {
+        let directory: String
+        let legacy: String?
+    }
+
+    static func identity(command: [String], root: URL) throws -> Identity? {
+        guard !command.isEmpty else { return nil }
         let root = root.standardizedFileURL.resolvingSymlinksInPath()
         let runtime = URL(fileURLWithPath: command[0]).lastPathComponent
         var index = 1
@@ -18,13 +23,18 @@ enum ProjectScope {
             // Only a direct JAR with a small, non-executable option set earns directory trust.
             // Other JVM invocations retain exact-command confirmation.
             guard let jar = command.firstIndex(of: "-jar"), jar + 1 < command.count else { return nil }
+            let jdk = URL(fileURLWithPath: command[0]).resolvingSymlinksInPath()
+            guard jdk.lastPathComponent == "java", jdk.deletingLastPathComponent().lastPathComponent == "bin",
+                  FileManager.default.fileExists(atPath: jdk.deletingLastPathComponent()
+                    .deletingLastPathComponent().appending(path: "release").path) else {
+                throw DatabaseReadError("invalid_project_scope")
+            }
             for flag in command[1..<jar] {
                 if flag.wholeMatch(of: /-Dspring\.profiles\.active=[A-Za-z0-9_-]+/) != nil {
                     guard profile.isEmpty else { return nil }
                     profile = flag
                 } else if flag.wholeMatch(of: /-X(m[sx]|ss)[1-9][0-9]*[kKmMgG]/) == nil,
-                          !["-Dfile.encoding=UTF-8", "-Dflowable.eventregistry.enabled=false",
-                            "-Dflowable.database-schema-update=false"].contains(flag) { return nil }
+                          flag != "-Dfile.encoding=UTF-8", !isProjectSwitch(flag, prefix: "-D") { return nil }
             }
             index = jar + 1
             guard !command[index].hasPrefix("@") else { throw DatabaseReadError("invalid_project_scope") }
@@ -32,8 +42,12 @@ enum ProjectScope {
             var options = Set<String>()
             for arg in command.dropFirst(index + 1) {
                 guard let key = arg.split(separator: "=").first, options.insert(String(key)).inserted else { return nil }
-                if ["--server.address=127.0.0.1", "--server.address=::1",
-                    "--flowable.eventregistry.enabled=false", "--flowable.database-schema-update=false"].contains(arg) {
+                if ["--server.address=127.0.0.1", "--server.address=::1"].contains(arg) ||
+                    isProjectSwitch(arg, prefix: "--") {
+                    continue
+                }
+                if arg.hasPrefix(SpringLocation.flag) {
+                    _ = try SpringLocation.paths(arg, root: root)
                     continue
                 }
                 if arg.hasPrefix("--logging.file.path=") {
@@ -52,15 +66,20 @@ enum ProjectScope {
         case "node", "nodejs": extensions = ["js", "mjs", "cjs", "ts"]
         case "ruby": extensions = ["rb"]
         default:
-            guard runtime.wholeMatch(of: /python(3(\.[0-9]+)?)?/) != nil else { return nil }
-            extensions = ["py"]
+            if runtime.wholeMatch(of: /python(3(\.[0-9]+)?)?/) != nil {
+                extensions = ["py"]
+            } else {
+                guard URL(fileURLWithPath: command[0]).standardizedFileURL.path.hasPrefix(root.path + "/") else { return nil }
+                index = 0
+                extensions = []
+            }
         }
         if extensions == ["py"] {
             while index < command.count, ["-u", "-B", "-I", "-s", "-E"].contains(command[index]) { index += 1 }
         }
         guard index < command.count else { return nil }
         let entry = command[index]
-        guard !entry.hasPrefix("-"), extensions.contains((entry as NSString).pathExtension) else { return nil }
+        guard !entry.hasPrefix("-"), index == 0 || extensions.contains((entry as NSString).pathExtension) else { return nil }
         let invalid = DatabaseReadError("invalid_project_scope")
         let script = try contained(entry, in: root)
         var directory = stat(), file = stat()
@@ -68,10 +87,22 @@ enum ProjectScope {
               !["/Users", "/private/tmp", "/private/var", "/tmp", "/var", "/Applications"].contains(root.path),
               lstat(root.path, &directory) == 0, directory.st_mode & S_IFMT == S_IFDIR,
               lstat(script.path, &file) == 0, file.st_mode & S_IFMT == S_IFREG else { throw invalid }
-        try validateArguments(Array(command.dropFirst(index + 1)), root: root)
-        let options = command[1..<index].joined(separator: ",")
-        let policy = runtime == "java" ? "java-entry-v1" : options
-        return policy + ":directory-v1:\(directory.st_dev):\(directory.st_ino):\(directory.st_birthtimespec.tv_sec):\(directory.st_birthtimespec.tv_nsec)"
+        let args = command.dropFirst(index + 1).filter { runtime != "java" || !$0.hasPrefix(SpringLocation.flag) }
+        try validateArguments(args, root: root)
+        let id = "directory-v1:\(directory.st_dev):\(directory.st_ino):\(directory.st_birthtimespec.tv_sec):\(directory.st_birthtimespec.tv_nsec)"
+        guard index > 0 else { return Identity(directory: id, legacy: nil) }
+        let policy = runtime == "java" ? "java-entry-v1" : command[1..<index].joined(separator: ",")
+        return Identity(directory: id, legacy: policy + ":" + id)
+    }
+
+    private static func isProjectSwitch(_ argument: String, prefix: String) -> Bool {
+        guard argument.hasPrefix(prefix) else { return false }
+        let value = String(argument.dropFirst(prefix.count))
+        guard value.wholeMatch(of: /[a-zA-Z][a-zA-Z0-9_.-]*=(true|false)/) != nil else { return false }
+        if prefix == "-D", !value.hasSuffix("=false") { return false }
+        let key = value.prefix { $0 != "=" }.lowercased()
+        return !["java", "jdk", "sun", "spring", "logging", "loader", "server", "management", "com.sun"]
+            .contains { key.hasPrefix($0 + ".") }
     }
 
     private static func contained(_ path: String, in root: URL) throws -> URL {
