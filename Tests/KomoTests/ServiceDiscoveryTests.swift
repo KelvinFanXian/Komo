@@ -3,8 +3,58 @@ import XCTest
 
 final class ServiceDiscoveryTests: XCTestCase {
     private func projectBranch(at root: String) throws -> String {
-        let output = try XCTUnwrap(CommandOutput.read("/usr/bin/git", ["-C", root, "branch", "--show-current"]))
-        return output.trimmingCharacters(in: .whitespacesAndNewlines)
+        try XCTUnwrap(GitWorktree.find(from: root)).branch
+    }
+
+    private func temporaryRoot() throws -> URL {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        return root.resolvingSymlinksInPath()
+    }
+
+    private func write(_ text: String, to url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(text.utf8).write(to: url)
+    }
+
+    func testNestedServiceUsesNearestCheckoutAndTracksBranchChanges() throws {
+        let base = try temporaryRoot()
+        let project = base.appending(path: "项目 a")
+        let cwd = project.appending(path: ".local/cache")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        XCTAssertNil(GitWorktree.find(from: cwd.path))
+        try write("ref: refs/heads/parent", to: base.appending(path: ".git/HEAD"))
+        let head = project.appending(path: ".git/HEAD")
+        try write("ref: refs/heads/feature/来料\n", to: head)
+        XCTAssertEqual(GitWorktree.find(from: cwd.path), GitWorktree(root: project.path, branch: "feature/来料"))
+        try write("ref: refs/heads/main\n", to: head)
+        XCTAssertEqual(GitWorktree.find(from: cwd.path)?.branch, "main")
+    }
+
+    func testLinkedWorktreeUsesPrivateHeadForAbsoluteAndRelativePaths() throws {
+        let base = try temporaryRoot()
+        let metadata = base.appending(path: "repo/.git/worktrees/linked repo")
+        let project = base.appending(path: "linked repo")
+        try write("ref: refs/heads/main", to: base.appending(path: "repo/.git/HEAD"))
+        let head = metadata.appending(path: "HEAD")
+        for path in [metadata.path, "../repo/.git/worktrees/linked repo"] {
+            try write("gitdir: \(path)\r\n", to: project.appending(path: ".git"))
+            try write("ref: refs/heads/feature/a\n", to: head)
+            XCTAssertEqual(GitWorktree.find(from: project.path), GitWorktree(root: project.path, branch: "feature/a"))
+            try write(String(repeating: "a", count: 40), to: head)
+            XCTAssertEqual(GitWorktree.find(from: project.path), GitWorktree(root: project.path, branch: ""))
+        }
+    }
+
+    func testBrokenNestedCheckoutDoesNotFallThroughToParent() throws {
+        let base = try temporaryRoot()
+        try write("ref: refs/heads/outer", to: base.appending(path: ".git/HEAD"))
+        let nested = base.appending(path: "nested")
+        for line in ["invalid", "gitdir: ../missing", "gitdir: ../.git\nextra", String(repeating: "x", count: 9000)] {
+            try write(line, to: nested.appending(path: ".git"))
+            XCTAssertNil(GitWorktree.find(from: nested.path))
+        }
     }
 
     func testParsesSeveralPortsWithoutMixingProcesses() {
@@ -61,22 +111,19 @@ final class ServiceDiscoveryTests: XCTestCase {
     }
 
     func testJavaLaunchedFromParentUsesJarWorktree() throws {
-        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        let project = base.appendingPathComponent("api project", isDirectory: true)
-        let folder = project.appendingPathComponent("target", isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: base) }
-        let jar = folder.appendingPathComponent("server.jar")
-        try Data().write(to: jar)
-        let gitRoot: (String) -> String? = { path in
-            path == folder.resolvingSymlinksInPath().path ? project.path : nil
-        }
+        let base = try temporaryRoot()
+        let project = base.appending(path: "api project")
+        let jar = project.appending(path: "target/server.jar")
+        try write("", to: jar)
+        try write("ref: refs/heads/api", to: project.appending(path: ".git/HEAD"))
         for path in [jar.path, "api project/target/server.jar"] {
-            XCTAssertEqual(ServiceScanner.worktree(cwd: base.path, jarPath: path, gitRoot: gitRoot), project.path)
+            XCTAssertEqual(ServiceScanner.worktree(cwd: base.path, jarPath: path),
+                           GitWorktree(root: project.path, branch: "api"))
         }
-        XCTAssertNil(ServiceScanner.worktree(cwd: base.path, jarPath: "api project/target/missing.jar", gitRoot: gitRoot))
-        XCTAssertNil(ServiceScanner.worktree(cwd: base.path, jarPath: nil, gitRoot: gitRoot))
-        XCTAssertEqual(ServiceScanner.worktree(cwd: base.path, jarPath: jar.path) { $0 }, base.path)
+        XCTAssertNil(ServiceScanner.worktree(cwd: base.path, jarPath: "api project/target/missing.jar"))
+        XCTAssertNil(ServiceScanner.worktree(cwd: base.path, jarPath: nil))
+        try write("ref: refs/heads/base", to: base.appending(path: ".git/HEAD"))
+        XCTAssertEqual(ServiceScanner.worktree(cwd: base.path, jarPath: jar.path)?.root, base.path)
     }
 
     func testNonListeningJavaStopRequiresSameLaunchIdentityAndState() {

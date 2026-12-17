@@ -28,7 +28,7 @@ flowchart LR
     A["Agent 启动本地服务"] --> B["扫描当前用户的 TCP 监听进程与 Java JAR 进程"]
     B --> C{"属于监控目录中的 Git worktree？"}
     C -- "否" --> X["不显示"]
-    C -- "是" --> D["读取实际 worktree 与分支"]
+    C -- "是" --> D["读取当前工作区的 HEAD"]
     D --> E["按当前分支或目录展示项目、端口、PID 和监听状态"]
     E --> F["搜索、隐藏或打开服务地址"]
     E --> K["复制完整工作目录"]
@@ -101,7 +101,7 @@ dotnet run --project Tests/SQLServer
 open .build/app/Komo.app
 ```
 
-桌面监控和许可检查不依赖第三方运行库。`lsof`、`ps` 与 `git` 使用 macOS 上的系统命令。首次打开时会自动发现当前用户在主目录下开发 worktree 中的监听进程和未监听的 Java JAR 进程；其他目录可手动选择。
+开发服务使用 macOS 自带的 `lsof` 和 `ps` 获取进程信息。Komo 直接读取最近的 `.git` 目录或指针文件，按该工作区自己的 `HEAD` 识别分支。运行时无需安装 Git 或命令行开发者工具。首次打开时会自动发现当前用户在主目录下开发 worktree 中的监听进程和未监听的 Java JAR 进程；其他目录可手动选择。
 
 ## 授权机制与术语
 
