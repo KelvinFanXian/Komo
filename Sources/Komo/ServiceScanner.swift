@@ -108,8 +108,10 @@ enum JavaProcessParser {
 }
 
 enum ServiceScanner {
-    static func scan(rootFilter: String?) throws -> [MonitoredService] {
-        guard let output = CommandOutput.read("/usr/sbin/lsof", ["-nP", "-Fpcun", "-iTCP", "-sTCP:LISTEN"]) else {
+    typealias ReadCommand = (String, [String]) -> String?
+
+    static func scan(rootFilter: String?, read: ReadCommand = CommandOutput.read) throws -> [MonitoredService] {
+        guard let output = read("/usr/sbin/lsof", ["-nP", "-Fpcun", "-iTCP", "-sTCP:LISTEN"]) else {
             throw MonitorError.lsofFailed
         }
         let ownUserID = UInt32(geteuid())
@@ -119,16 +121,16 @@ enum ServiceScanner {
         let listeners = LsofParser.parse(output).filter { $0.userID == ownUserID }
         let listeningIDs = Set(listeners.map(\.pid))
         var javaIdentities: [Int32: JavaProcessIdentity] = [:]
-        if let processList = CommandOutput.read("/bin/ps", ["-U", String(ownUserID), "-o", "pid=,uid=,comm=", "-ww"]) {
+        if let processList = read("/bin/ps", ["-U", String(ownUserID), "-o", "pid=,uid=,comm=", "-ww"]) {
             for pid in JavaProcessParser.processIDs(processList, userID: ownUserID) {
-                guard let details = CommandOutput.read("/bin/ps", ["-p", String(pid), "-o", "lstart=", "-o", "command=", "-ww"]),
+                guard let details = read("/bin/ps", ["-p", String(pid), "-o", "lstart=", "-o", "command=", "-ww"]),
                       let identity = JavaProcessParser.identity(details) else { continue }
                 javaIdentities[pid] = identity
             }
         }
 
         for process in listeners {
-            guard let worktree = gitWorktree(for: process.pid, java: javaIdentities[process.pid]),
+            guard let worktree = gitWorktree(for: process.pid, java: javaIdentities[process.pid], read: read),
                   ServiceScope.includes(worktree: worktree.root, selectedRoot: filter, home: home) else { continue }
             services.append(MonitoredService(
                 pid: process.pid,
@@ -142,7 +144,7 @@ enum ServiceScanner {
             ))
         }
         for (pid, identity) in javaIdentities where !listeningIDs.contains(pid) {
-            guard let worktree = gitWorktree(for: pid, java: identity),
+            guard let worktree = gitWorktree(for: pid, java: identity, read: read),
                   ServiceScope.includes(worktree: worktree.root, selectedRoot: filter, home: home) else { continue }
             services.append(MonitoredService(
                 pid: pid, command: "java", userID: ownUserID,
@@ -161,8 +163,9 @@ enum ServiceScanner {
         }
     }
 
-    private static func gitWorktree(for pid: Int32, java: JavaProcessIdentity?) -> GitWorktree? {
-        guard let output = CommandOutput.read("/usr/sbin/lsof", ["-nP", "-a", "-p", String(pid), "-d", "cwd", "-Fpn"]),
+    private static func gitWorktree(for pid: Int32, java: JavaProcessIdentity?,
+                                    read: ReadCommand) -> GitWorktree? {
+        guard let output = read("/usr/sbin/lsof", ["-nP", "-a", "-p", String(pid), "-d", "cwd", "-Fpn"]),
               let cwd = output.split(separator: "\n").first(where: { $0.first == "n" }).map({ String($0.dropFirst()) })
         else { return nil }
         return worktree(cwd: cwd, jarPath: java?.jarPath)

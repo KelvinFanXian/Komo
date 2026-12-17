@@ -18,6 +18,33 @@ final class ServiceDiscoveryTests: XCTestCase {
         try Data(text.utf8).write(to: url)
     }
 
+    func testRedisListenerRemainsVisibleWithoutGitCommand() throws {
+        let project = try temporaryRoot().appending(path: "sample-project")
+        let cwd = project.appending(path: ".local/cache")
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+        try write("ref: refs/heads/main\n", to: project.appending(path: ".git/HEAD"))
+
+        let services = try ServiceScanner.scan(rootFilter: project.path) { executable, args in
+            switch executable {
+            case "/bin/ps": return ""
+            case "/usr/sbin/lsof" where args.contains("cwd"):
+                return "p42\nfcwd\nn\(cwd.path)\n"
+            case "/usr/sbin/lsof":
+                return "p42\ncredis-server\nu\(geteuid())\nf8\nn127.0.0.1:16379\n"
+            default:
+                XCTFail("服务发现调用了额外的命令 \(executable)")
+                return nil
+            }
+        }
+        XCTAssertEqual(services.count, 1)
+        let service = try XCTUnwrap(services.first)
+        XCTAssertEqual(service.pid, 42)
+        XCTAssertEqual(service.runtime, .redis)
+        XCTAssertEqual(service.worktree, project.path)
+        XCTAssertEqual(service.group, .branch("main"))
+        XCTAssertEqual(service.ports, [16379])
+    }
+
     func testNestedServiceUsesNearestCheckoutAndTracksBranchChanges() throws {
         let base = try temporaryRoot()
         let project = base.appending(path: "项目 a")
@@ -172,9 +199,16 @@ final class ServiceDiscoveryTests: XCTestCase {
         XCTAssertTrue(ServiceScope.includes(worktree: "/opt/projects/app", selectedRoot: "/opt/projects", home: home))
     }
 
+    private func fixtureValue(_ key: String) throws -> String {
+        guard let value = ProcessInfo.processInfo.environment[key] else {
+            throw XCTSkip("实机用例未指定 \(key)")
+        }
+        return value
+    }
+
     func testLiveServiceAtExpectedPortWhenRequested() throws {
-        guard let value = ProcessInfo.processInfo.environment["KOMO_EXPECT_PORT"],
-              let port = Int(value) else { return }
+        let value = try fixtureValue("KOMO_EXPECT_PORT")
+        let port = try XCTUnwrap(Int(value))
         let expectedBranch = ProcessInfo.processInfo.environment["KOMO_EXPECT_BRANCH"]
         let services = try ServiceScanner.scan(rootFilter: nil)
         let service = try XCTUnwrap(services.first { $0.ports.contains(port) })
@@ -183,8 +217,8 @@ final class ServiceDiscoveryTests: XCTestCase {
     }
 
     func testFindsExpectedNonListeningJavaWhenRequested() throws {
-        guard let value = ProcessInfo.processInfo.environment["KOMO_EXPECT_UNLISTENING_PID"],
-              let pid = Int32(value) else { return }
+        let value = try fixtureValue("KOMO_EXPECT_UNLISTENING_PID")
+        let pid = try XCTUnwrap(Int32(value))
         let services = try ServiceScanner.scan(rootFilter: nil)
         let service = try XCTUnwrap(services.first { $0.pid == pid })
         XCTAssertEqual(service.runtime, .java)
@@ -193,8 +227,8 @@ final class ServiceDiscoveryTests: XCTestCase {
     }
 
     func testStopsTemporaryNonListeningJavaWhenRequested() throws {
-        guard let value = ProcessInfo.processInfo.environment["KOMO_STOP_UNLISTENING_PID"],
-              let pid = Int32(value) else { return }
+        let value = try fixtureValue("KOMO_STOP_UNLISTENING_PID")
+        let pid = try XCTUnwrap(Int32(value))
         let projectRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().path
         let service = try XCTUnwrap(ServiceScanner.scan(rootFilter: projectRoot).first { $0.pid == pid })
         XCTAssertFalse(service.isListening)
@@ -203,14 +237,14 @@ final class ServiceDiscoveryTests: XCTestCase {
     }
 
     func testInfrastructurePortIsExcludedWhenRequested() throws {
-        guard let value = ProcessInfo.processInfo.environment["KOMO_EXCLUDE_PORT"],
-              let port = Int(value) else { return }
+        let value = try fixtureValue("KOMO_EXCLUDE_PORT")
+        let port = try XCTUnwrap(Int(value))
         XCTAssertFalse(try ServiceScanner.scan(rootFilter: nil).contains { $0.ports.contains(port) })
     }
 
     func testStopsOnlyRequestedTemporaryServiceWhenRequested() throws {
-        guard let value = ProcessInfo.processInfo.environment["KOMO_STOP_PORT"],
-              let port = Int(value) else { return }
+        let value = try fixtureValue("KOMO_STOP_PORT")
+        let port = try XCTUnwrap(Int(value))
         let projectRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().path
         let service = try XCTUnwrap(ServiceScanner.scan(rootFilter: projectRoot).first { $0.ports.contains(port) })
         XCTAssertEqual(service.branch, try projectBranch(at: projectRoot))
@@ -221,7 +255,7 @@ final class ServiceDiscoveryTests: XCTestCase {
 
     @MainActor
     func testStopsOnlyVisibleBranchServicesWhenRequested() async throws {
-        guard let value = ProcessInfo.processInfo.environment["KOMO_STOP_PORTS"] else { return }
+        let value = try fixtureValue("KOMO_STOP_PORTS")
         let ports = Set(value.split(separator: ",").compactMap { Int($0) })
         XCTAssertEqual(ports.count, 2)
         let projectRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().path
