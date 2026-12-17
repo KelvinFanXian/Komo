@@ -232,6 +232,7 @@ struct ConnectionPermitView: View {
     @State private var showAuthorizationGuide = false
     @State private var pendingDelete: PermitConnection?
     @State private var pendingRevoke: RevokeRequest?
+    @State private var pendingForget: (grantID: UUID, project: TrustedProject)?
     @State private var errorMessage: String?
     @State private var canEdit = false
     @State private var cardDrag: ConnectionCardDrag?
@@ -270,6 +271,12 @@ struct ConnectionPermitView: View {
         }
         .background(Palette.paper)
         .task { load() }
+        .onReceive(NotificationCenter.default.publisher(for: PermitFile.trustChanged)
+            .receive(on: DispatchQueue.main)) { notice in
+            if let update = notice.object as? ProgramTrustUpdate, update.directory == file.directory {
+                update.apply(to: &registry)
+            }
+        }
         .sheet(item: $editor) { item in
             switch item {
             case .connection(let connection):
@@ -302,6 +309,21 @@ struct ConnectionPermitView: View {
             Button("删除连接", role: .destructive) { deleteConnection(connection) }
         } message: { connection in
             Text("将从本机移除「\(cardHeading(connection))」、全部关联授权和历史，以及该连接独用的钥匙串凭据。此操作无法撤销，不会删除数据库中的数据。")
+        }
+        .alert("取消此项目的信任？", isPresented: Binding(
+            get: { pendingForget != nil },
+            set: { if !$0 { pendingForget = nil } }
+        ), presenting: pendingForget) { item in
+            Button("取消信任", role: .destructive) {
+                do { registry = try file.forgetProject(item.project, grantID: item.grantID) }
+                catch {
+                    load()
+                    errorMessage = "无法取消信任，请核对最新的项目授权详情。"
+                }
+            }
+            Button("保留信任", role: .cancel) {}
+        } message: { item in
+            Text("\(item.project.directory)\n\n清除此条授权下该目录的已知启动确认，包括同一次确认关联的其他数据源。下次启动需重新确认。保留连接许可、其他项目和运行中的进程。")
         }
         .alert("收回权限？", isPresented: Binding(
             get: { pendingRevoke != nil },
@@ -728,7 +750,7 @@ struct ConnectionPermitView: View {
             HStack {
                 if capability.operation == .program {
                     Text(capability.operation.authorizationTitle).fontWeight(.medium).foregroundStyle(Palette.ink)
-                    Button("重置启动确认") {
+                    Button("重置全部启动确认") {
                         do { registry = try file.save(registry, resetting: Set(grants.map(\.id))) }
                         catch { errorMessage = "重置失败，请重新打开连接许可后再试。" }
                     }
@@ -788,6 +810,11 @@ struct ConnectionPermitView: View {
                         pendingRevoke = RevokeRequest(connection: connection, grants: [grant])
                     }
                     .accessibilityLabel("收回\(capability.operation.displayTitle) \(grant.purpose)")
+                }
+                if capability.operation == .program {
+                    ProgramTrustList(grant: grant) { project in
+                        pendingForget = (grant.id, project)
+                    }
                 }
             }
         }

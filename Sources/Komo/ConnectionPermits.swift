@@ -188,6 +188,7 @@ struct PermitGrant: Codable, Identifiable {
     var revokedAt: Date?
     var pausedAt: Date?
     var confirmedPrograms: [Data]?
+    var programDetails: [ProgramTrust]?
 
     // Pausing blocks use, but the grant remains current for editing and revocation.
     var isPaused: Bool { pausedAt != nil }
@@ -511,9 +512,22 @@ struct PermitFile {
 
     // Confirmation metadata is owned by the desktop. Merge it under the same lock so
     // a connection editor opened before the prompt cannot lose or restore a confirmation.
-    func rememberProgram(_ digest: Data, grants: Set<UUID>) throws {
+    static let trustChanged = Notification.Name("Komo.programTrustChanged")
+
+    func rememberProgram(_ trust: ProgramTrust, grants: Set<UUID>) throws {
+        try updateTrust(trust, grants: grants, confirming: true)
+    }
+
+    // An old fingerprint can be annotated, never added, on a successful launch.
+    func recordProgramUse(_ trust: ProgramTrust, grants: Set<UUID>) throws {
+        try updateTrust(trust, grants: grants, confirming: false)
+    }
+
+    private func updateTrust(_ trust: ProgramTrust, grants: Set<UUID>, confirming: Bool) throws {
         try locked {
-            var current = try load()
+            let key = try keys.key()
+            guard try validate(file, type: S_IFREG, mode: 0o600) else { throw PermitStorageError.staleEdit }
+            var current = try decode(open(Data(contentsOf: file), key: key))
             let indices = current.grants.indices.filter { grants.contains(current.grants[$0].id) }
             guard !grants.isEmpty, indices.count == grants.count else { throw PermitStorageError.staleEdit }
             for index in indices {
@@ -521,10 +535,47 @@ struct PermitFile {
                 guard grant.operation == .program, !grant.isPaused, grant.revokedAt == nil,
                       grant.expiresAt > Date() else { throw PermitStorageError.staleEdit }
                 var entries = grant.confirmedPrograms ?? []
-                if !entries.contains(digest) { entries.append(digest) }
-                current.grants[index].confirmedPrograms = Array(entries.suffix(128))
+                if !entries.contains(trust.digest) {
+                    guard confirming else { throw PermitStorageError.staleEdit }
+                    entries.append(trust.digest)
+                }
+                let retained = Array(entries.suffix(128))
+                let details = grant.programDetails ?? []
+                var detail = trust
+                if !confirming {
+                    let previous = details.first { $0.digest == trust.digest }
+                    detail.firstConfirmed = previous?.firstConfirmed
+                    if let last = previous?.lastUsed, last > (trust.lastUsed ?? .distantPast) {
+                        detail.lastUsed = last
+                    }
+                }
+                current.grants[index].confirmedPrograms = retained
+                current.grants[index].programDetails = details.filter {
+                    retained.contains($0.digest) && $0.digest != trust.digest
+                } + [detail]
             }
+            try persist(JSONEncoder().encode(current), key: key)
+            // Publish just the affected display rows in commit order. Refreshing the
+            // open panel must not cause another Keychain lookup or replace an edit.
+            let change = ProgramTrustUpdate(directory: directory, registry: current, indices: indices)
+            NotificationCenter.default.post(name: Self.trustChanged, object: change)
+        }
+    }
+
+    // The same fingerprint on multiple grants represents a single multi-source launch.
+    func forgetProject(_ project: TrustedProject, grantID: UUID) throws -> PermitRegistry {
+        try locked {
+            var current = try load()
+            guard let grant = current.grants.first(where: { $0.id == grantID && $0.operation == .program }),
+                  let latest = grant.trustedProjects.first(where: { $0.directory == project.directory }),
+                  latest.digests == project.digests else { throw PermitStorageError.staleEdit }
+            for index in current.grants.indices {
+                current.grants[index].confirmedPrograms?.removeAll { latest.digests.contains($0) }
+                current.grants[index].programDetails?.removeAll { latest.digests.contains($0.digest) }
+            }
+            current.revision = UUID()
             try persist(JSONEncoder().encode(current), key: keys.key())
+            return current
         }
     }
 
@@ -534,11 +585,12 @@ struct PermitFile {
             let latest = try load()
             guard latest.revision == registry.revision else { throw PermitStorageError.staleEdit }
             var saved = registry
-            let remembered = Dictionary(uniqueKeysWithValues: latest.grants.map { ($0.id, $0.confirmedPrograms) })
+            let remembered = Dictionary(uniqueKeysWithValues: latest.grants.map { ($0.id, $0) })
             for index in saved.grants.indices {
                 let grant = saved.grants[index]
                 let keep = grant.operation == .program && grant.revokedAt == nil && !confirmations.contains(grant.id)
-                saved.grants[index].confirmedPrograms = keep ? (remembered[grant.id] ?? nil) : nil
+                saved.grants[index].confirmedPrograms = keep ? remembered[grant.id]?.confirmedPrograms : nil
+                saved.grants[index].programDetails = keep ? remembered[grant.id]?.programDetails : nil
             }
             saved.version = PermitRegistry.currentVersion
             saved.revision = UUID()

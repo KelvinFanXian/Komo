@@ -281,24 +281,24 @@ struct ProgramLaunch {
             if case .managed(let item) = binding { return item.grant }
             return nil
         })
-        func remembered() throws -> Bool {
+        func remembered() throws -> Data? {
             guard let current = try? database.file.load() else { throw DatabaseReadError("local_state_unavailable") }
-            return ([identity] + [sessionIdentity].compactMap { $0 }).contains { digest in
+            return ([identity] + [sessionIdentity].compactMap { $0 }).first { digest in
                 let approved = current.grants.filter { $0.confirmedPrograms?.contains(digest) == true }
                 return !grantIDs.isEmpty && grantIDs.isSubset(of: approved.map(\.id))
             }
         }
-        var alreadyConfirmed = try remembered()
+        var matched = try remembered()
         var locked = false
         defer { if locked { Self.approvalGate.unlock() } }
-        if !alreadyConfirmed {
+        if matched == nil {
             let concurrent = !Self.approvalGate.try()
             guard !concurrent || Self.approvalGate.lock(before: Date().addingTimeInterval(24)) else {
                 throw DatabaseReadError("launch_not_confirmed")
             }
             locked = true
-            alreadyConfirmed = try remembered()
-            guard !concurrent || alreadyConfirmed else { throw DatabaseReadError("launch_not_confirmed") }
+            matched = try remembered()
+            guard !concurrent || matched != nil else { throw DatabaseReadError("launch_not_confirmed") }
         }
         let mappings = zip(request.sources, bindings).enumerated().map { index, pair in
             let (source, binding) = pair
@@ -315,14 +315,14 @@ struct ProgramLaunch {
         }
         let review = Review(command: command, directory: root.path, mappings: mappings,
                             project: summary, sessionAvailable: sessionIdentity != nil)
-        let mode = alreadyConfirmed ? Mode.once : choose(review)
+        let mode = matched == nil ? choose(review) : .once
         guard let mode, mode != .session || sessionIdentity != nil else {
             throw DatabaseReadError("launch_not_confirmed")
         }
         func revalidate() throws {
             guard try request.validate() == root, try fingerprint(request, bindings, root).digest == identity,
                   try resolve(request, root: root) == bindings,
-                  try !alreadyConfirmed || remembered() else {
+                  try matched == nil || remembered() == matched else {
                 throw DatabaseReadError("target_changed")
             }
         }
@@ -335,16 +335,28 @@ struct ProgramLaunch {
             secrets[binding.variable] = value
         }
         try revalidate()
+        func trust(_ digest: Data) -> ProgramTrust {
+            ProgramTrust(digest: digest, directory: root.path, directoryScope: summary != nil,
+                         sessionOnly: digest == sessionIdentity)
+        }
         if mode != .once {
             let digest: Data
             if mode == .session, let sessionIdentity { digest = sessionIdentity }
             else { digest = identity }
-            do { try database.file.rememberProgram(digest, grants: grantIDs) }
+            var detail = trust(digest)
+            detail.firstConfirmed = .now
+            do { try database.file.rememberProgram(detail, grants: grantIDs) }
             catch { throw DatabaseReadError("local_state_unavailable") }
+            matched = digest
             try revalidate()
-            guard try remembered() else { throw DatabaseReadError("target_changed") }
         }
         guard let pid = try? spawn(review, secrets), pid > 0 else { throw DatabaseReadError("launch_failed") }
+        if let matched {
+            var detail = trust(matched)
+            detail.lastUsed = .now
+            // A metadata failure cannot turn a running process into a failed launch or trigger a retry.
+            try? database.file.recordProgramUse(detail, grants: grantIDs)
+        }
         return ["decision": "allowed", "pid": pid]
     }
 

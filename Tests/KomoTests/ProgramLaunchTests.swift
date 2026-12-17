@@ -1,4 +1,6 @@
 import AppKit
+import CryptoKit
+import SwiftUI
 import Foundation
 import XCTest
 @testable import Komo
@@ -905,5 +907,118 @@ extension ProgramLaunchTests {
         request.command = [second, "a.py"]
         _ = try runner.perform(request) { _, _ in 1 }
         XCTAssertEqual(approvals, 2)
+    }
+}
+
+extension ProgramLaunchTests {
+    func testUpgradeBackfillsEncryptedFingerprintWithoutPromptOrInventedDate() throws {
+        try projectFixture()
+        _ = try runner.perform(request) { _, _ in 1 }
+        var old = try file.load()
+        let originalDigests = old.grants.map(\.confirmedPrograms)
+        // Recreate a 0.5.7 vault: only digest arrays, no display metadata.
+        for index in old.grants.indices { old.grants[index].programDetails = nil }
+        let magic = Data("KomoVault1".utf8)
+        let payload = try JSONEncoder().encode(old)
+        XCTAssertFalse(String(decoding: payload, as: UTF8.self).contains("programDetails"))
+        let sealed = try AES.GCM.seal(payload, using: file.keys.key(), authenticating: magic)
+        let url = file.directory.appending(path: "registry.json")
+        let bytes = magic + (try XCTUnwrap(sealed.combined))
+        try bytes.write(to: url)
+        try file.prepare()
+        XCTAssertEqual(try Data(contentsOf: url), bytes)
+        XCTAssertTrue(try file.load().grants.allSatisfy { $0.unlabelledConfirmationCount == 1 && $0.trustedProjects.isEmpty })
+
+        var check = request!
+        check.command = nil
+        check.access = nil
+        _ = try runner.perform(check)
+        XCTAssertEqual(try Data(contentsOf: url), bytes)
+        request.sessionID = UUID()
+        request.command?.append(contentsOf: ["--batch", "new-batch"])
+        let noPrompt = ProgramLaunch(database: runner.database, choose: { _ in XCTFail("Unexpected confirmation"); return nil })
+        _ = try noPrompt.perform(request) { _, _ in 2 }
+        let updated = try file.load()
+        XCTAssertEqual(updated.grants.map(\.confirmedPrograms), originalDigests)
+        for grant in updated.grants {
+            let project = try XCTUnwrap(grant.trustedProjects.first)
+            XCTAssertEqual(grant.unlabelledConfirmationCount, 0)
+            XCTAssertEqual(project.directory, try request.validate().path)
+            XCTAssertNil(project.firstConfirmed)
+            XCTAssertNotNil(project.lastUsed)
+            XCTAssertEqual(project.mode, "仅首次确认")
+            XCTAssertNil(try Data(contentsOf: url).range(of: Data(project.directory.utf8)))
+        }
+        _ = try noPrompt.perform(request) { _, _ in 3 }
+        XCTAssertNil(try file.load().grants[0].trustedProjects.first?.firstConfirmed)
+        XCTAssertEqual(approvals, 1)
+    }
+
+    func testForgetOneProjectDoesNotClearOtherTrustOrAllowStaleRestore() throws {
+        try projectFixture()
+        let first = request!
+        _ = try runner.perform(first) { _, _ in 11 }
+        let other = root.appending(path: "second", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+        for name in ["app.yml", "config.json", "a.py"] {
+            try FileManager.default.copyItem(at: root.appending(path: name), to: other.appending(path: name))
+        }
+        request.directory = other.path
+        _ = try runner.perform(request) { _, _ in 12 }
+        XCTAssertEqual(approvals, 2)
+        let stale = try file.load()
+        let grant = stale.grants[0]
+        XCTAssertEqual(grant.trustedProjects.count, 2)
+        let project = try XCTUnwrap(grant.trustedProjects.first { $0.name != "second" })
+        let detail = try XCTUnwrap(project.confirmations.first)
+        XCTAssertNotNil(project.firstConfirmed)
+        XCTAssertNotNil(project.lastUsed)
+        let updated = try file.forgetProject(project, grantID: grant.id)
+        XCTAssertTrue(updated.grants.allSatisfy { $0.trustedProjects.map(\.name) == ["second"] && !$0.isPaused && $0.revokedAt == nil })
+        XCTAssertThrowsError(try file.recordProgramUse(detail, grants: Set(stale.grants.map(\.id))))
+        XCTAssertThrowsError(try file.forgetProject(project, grantID: grant.id))
+        XCTAssertThrowsError(try file.save(stale))
+        var saved = updated
+        ProgramTrustUpdate(directory: file.directory, registry: stale, indices: [0, 1]).apply(to: &saved)
+        XCTAssertTrue(saved.grants.allSatisfy { $0.trustedProjects.map(\.name) == ["second"] })
+        _ = try runner.perform(request) { _, _ in 13 }
+        XCTAssertEqual(approvals, 2)
+        _ = try runner.perform(first) { _, _ in 14 }
+        XCTAssertEqual(approvals, 3)
+        let reset = try file.save(saved, resetting: Set(saved.grants.map(\.id)))
+        XCTAssertTrue(reset.grants.allSatisfy { $0.programDetails == nil && $0.confirmedPrograms == nil })
+    }
+
+    func testProgramDetailsRespectModeAndOnlyCountSuccessfulSpawns() throws {
+        try projectFixture()
+        let once = ProgramLaunch(database: runner.database, choose: { _ in .once })
+        _ = try once.perform(request) { _, _ in 1 }
+        XCTAssertTrue(try file.load().grants.allSatisfy { $0.trustedProjects.isEmpty })
+        let session = ProgramLaunch(database: runner.database, choose: { _ in .session })
+        XCTAssertThrowsError(try session.perform(request) { _, _ in 0 })
+        let grant = try file.load().grants[0]
+        let project = try XCTUnwrap(grant.trustedProjects.first)
+        XCTAssertEqual(project.mode, "仅限原会话")
+        XCTAssertNil(project.lastUsed)
+        _ = try runner.perform(request) { _, _ in 2 }
+        let saved = try file.save(registry)
+        XCTAssertEqual(saved.grants[0].trustedProjects.first?.firstConfirmed, project.firstConfirmed)
+        XCTAssertNotNil(saved.grants[0].trustedProjects.first?.lastUsed)
+        XCTAssertEqual(approvals, 0)
+    }
+
+    @MainActor
+    func testProgramTrustRowsLayoutOffscreen() async throws {
+        _ = NSApplication.shared
+        var grant = registry.grants[0]
+        let digest = Data(repeating: 2, count: 32)
+        grant.confirmedPrograms = [Data(repeating: 1, count: 32), digest]
+        grant.programDetails = [ProgramTrust(digest: digest, directory: "/demo/项目 A",
+            directoryScope: true, sessionOnly: false, firstConfirmed: .now, lastUsed: .now)]
+        let view = NSHostingView(rootView: ProgramTrustList(grant: grant) { _ in XCTFail() }.frame(width: 620))
+        view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(grant.unlabelledConfirmationCount, 1)
+        XCTAssertEqual(grant.trustedProjects.first?.name, "项目 A")
+        XCTAssertGreaterThan(view.fittingSize.height, 65)
     }
 }
