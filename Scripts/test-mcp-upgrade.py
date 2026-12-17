@@ -75,6 +75,8 @@ def test_upgrade(root):
             for tool in replies[0]["tools"]:
                 if tool["name"] in ("program_check", "program_run"):
                     source = tool["inputSchema"]["properties"]["sources"]["items"]
+                    assert set(source["properties"]["kind"]["enum"]) == {"postgresql", "sqlServer", "mysql"}
+                    assert "Redis 由项目自管" in tool["description"]
                     assert "envPrefix" in source["properties"] and "config" not in source["required"]
                     assert "不要求重填" in tool["description"]
             assert "EXCLUDED" in descriptions["database_write"]

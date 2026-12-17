@@ -5,7 +5,7 @@ import Synchronization
 
 struct ProgramRequest: Codable {
     var directory: String
-    let sources: [ProgramSource]
+    var sources: [ProgramSource]
     var purpose: String?
     var command: [String]?
     var access: [ProjectScope.Access]?
@@ -38,6 +38,17 @@ struct ProgramRequest: Codable {
         key.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}/) != nil
     }
 
+    // Legacy callers may still include Redis. Exclude it before any project file,
+    // vault, environment, confirmation, or idempotency calculation is consulted.
+    func managedRequest() throws -> Self {
+        guard (1...16).contains(sources.count) else { throw DatabaseReadError("invalid_request") }
+        var copy = self
+        let indices = sources.indices.filter { sources[$0].kind != .redis }
+        copy.sources = indices.map { sources[$0] }
+        if let access, access.count == sources.count { copy.access = indices.map { access[$0] } }
+        return copy
+    }
+
     func validate() throws -> URL {
         let invalid = DatabaseReadError("invalid_request")
         func clean(_ value: String) -> Bool {
@@ -54,7 +65,6 @@ struct ProgramRequest: Codable {
               sources.allSatisfy({ source in
                   if source.envPrefix != nil { return source.isValidRegistrationRequest }
                   guard let config = source.config, clean(config) else { return false }
-                  if source.requestsLocalRedis { return source.connection == nil && source.purpose == nil }
                   guard let variable = source.passwordEnv, source.accountKey != nil else { return false }
                   return variable.wholeMatch(of: /[A-Za-z_][A-Za-z0-9_]{0,127}/) != nil &&
                       ["PASSWORD", "PASS", "PWD", "SECRET"].contains(where: variable.uppercased().hasSuffix) &&
@@ -84,7 +94,7 @@ struct ProgramRequest: Codable {
 // Only fixed codes and actions may leave the desktop. The caller knows its own source order.
 enum ProgramSourceCheck: String {
     case ready, paused
-    case localRedis = "local_redis"
+    case projectRedis = "project_redis"
     case grant = "no_valid_grant"
     case disabled = "capability_disabled"
     case credential = "missing_credential"
@@ -93,7 +103,7 @@ enum ProgramSourceCheck: String {
     case ambiguous = "ambiguous_target"
     case invalid = "invalid_request"
 
-    var blocksLaunch: Bool { self != .ready && self != .localRedis }
+    var blocksLaunch: Bool { self != .ready && self != .projectRedis }
 
     // Keep the first failure as decision, but guide the caller even when a later source needs a grant.
     static func preflightGuidance(_ checks: [Self]) -> [String: Any] {
@@ -107,14 +117,14 @@ enum ProgramSourceCheck: String {
         if !other.isEmpty {
             action += "对 otherBlockingIndexes 中的源逐项按 nextAction 处理，不要求新增许可。"
         }
-        action += "用户确认处理后按原请求重新 program_check 全部数据源。"
+        action += "用户确认处理后按原请求重新 program_check 全部关系型数据源。"
         return ["grantReviewIndexes": grants, "otherBlockingIndexes": other, "nextAction": action]
     }
 
     var nextAction: String {
         switch self {
         case .ready: "无需补充许可"
-        case .localRedis: "本机免密 Redis，无需程序授权"
+        case .projectRedis: "Redis 由项目自管，Komo 不核验或注入凭据"
         case .grant: "请用户在 Komo「连接许可」核对该连接的程序授权口令和有效期。确实缺少时点矩形播放图标创建「程序授权」，点「保存授权」。"
         case .paused: "请用户核对暂停状态"
         case .disabled: "请用户核对程序能力开关"
@@ -129,7 +139,6 @@ enum ProgramSourceCheck: String {
 
 struct ProgramLaunch {
     private enum Binding: Equatable, Encodable {
-        case localRedis(ConnectionTarget)
         case managed(Managed)
     }
 
@@ -174,12 +183,11 @@ struct ProgramLaunch {
         let targets = request.sources.map { source in
             Result { source.envPrefix == nil ? try source.target(in: root) : nil }
         }
-        let registry = request.sources.allSatisfy(\.requestsLocalRedis) ? nil : try? database.file.load()
+        let registry = try? database.file.load()
         let now = Date()
         func bind(_ index: Int) throws -> Binding {
             let source = request.sources[index]
             let target = try targets[index].get()
-            if source.requestsLocalRedis, let target { return .localRedis(target) }
             guard let registry else { throw DatabaseReadError("local_state_unavailable") }
             guard let variable = source.passwordVariable else { throw DatabaseReadError("invalid_request") }
             let matches = registry.connections.filter { record in
@@ -207,10 +215,10 @@ struct ProgramLaunch {
         guard request.command == nil else { return try request.sources.indices.map(bind) }
         var bindings = [Binding]()
         var checks = [ProgramSourceCheck]()
-        for (index, source) in request.sources.enumerated() {
+        for index in request.sources.indices {
             do {
                 bindings.append(try bind(index))
-                checks.append(source.requestsLocalRedis ? .localRedis : .ready)
+                checks.append(.ready)
             } catch let error as DatabaseReadError {
                 guard let check = ProgramSourceCheck(rawValue: error.code), check.blocksLaunch else { throw error }
                 checks.append(check)
@@ -265,21 +273,31 @@ struct ProgramLaunch {
 
     func perform(_ request: ProgramRequest,
                  spawn: (Review, [String: String]) throws -> Int32 = ProgramLaunch.start) throws -> [String: Any] {
-        let root = try request.validate()
-        let bindings = try resolve(request, root: root)
-        // With no credentials to deliver the caller uses its normal execution context.
-        // Never turn the desktop service into an unconfirmed arbitrary process launcher.
-        if request.sources.allSatisfy(\.requestsLocalRedis) {
-            return ["decision": "allowed", "count": bindings.count, "launchLocally": true]
+        let managed = try request.managedRequest()
+        if managed.sources.isEmpty {
+            // No desktop launch and no database permission implied.
+            return ["decision": "allowed", "count": request.sources.count, "launchLocally": true]
         }
-        guard let command = request.command else { return ["decision": "allowed", "count": bindings.count] }
+        let root = try managed.validate()
+        let bindings: [Binding]
+        do {
+            bindings = try resolve(managed, root: root)
+        } catch let error as DatabaseReadError where !error.checks.isEmpty {
+            // Preserve the original sourceIndex values in preflight diagnostics.
+            var checks = error.checks.makeIterator()
+            let original: [ProgramSourceCheck] = request.sources.map {
+                $0.kind == .redis ? .projectRedis : (checks.next() ?? .invalid)
+            }
+            throw DatabaseReadError(error.code, checks: original)
+        }
+        guard let command = managed.command else { return ["decision": "allowed", "count": request.sources.count] }
+        let request = managed
         let (identity, summary) = try fingerprint(request, bindings, root)
         let sessionIdentity = request.sessionID.map {
             Data(SHA256.hash(data: identity + Data((Self.desktop.uuidString + $0.uuidString).utf8)))
         }
-        let grantIDs = Set(bindings.compactMap { binding -> UUID? in
-            if case .managed(let item) = binding { return item.grant }
-            return nil
+        let grantIDs = Set(bindings.map { binding in
+            switch binding { case .managed(let item): item.grant }
         })
         func remembered() throws -> Data? {
             guard let current = try? database.file.load() else { throw DatabaseReadError("local_state_unavailable") }
@@ -304,8 +322,6 @@ struct ProgramLaunch {
             let (source, binding) = pair
             let role = request.access.map { $0[index] == .readOnly ? "声明只读 · " : "声明读写 · " } ?? ""
             switch binding {
-            case .localRedis(let target):
-                return "本机免密 Redis · \(target.address) · \(target.resource)\n\(source.config ?? "") · 不注入密码"
             case .managed(let item):
                 let target = item.target
                 let origin = source.config ?? "Komo 登记 · 注入连接资料和密码"

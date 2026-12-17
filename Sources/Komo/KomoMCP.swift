@@ -5,7 +5,7 @@ import Synchronization
 
 enum KomoMCP {
     // Clients may show only the selected tool description, without initialize.instructions.
-    private static let route = "跨库全量对账、批量迁移等更适合脚本时，首次查写前先找工作区已有的固定脚本项目。适用就先用 program_check 预检全部数据源。无适用项目才保守使用数据库 MCP，能力不足时停止并提示升级 Komo。禁止临时写脚本、按口令选路径或在拒绝后切换通道。"
+    private static let route = "跨库全量对账、批量迁移等更适合脚本时，首次查写前先找工作区已有的固定脚本项目。适用就先用 program_check 预检全部关系型数据源。无适用项目才保守使用数据库 MCP，能力不足时停止并提示升级 Komo。禁止临时写脚本、按口令选路径或在拒绝后切换通道。"
     private static let registeredSource = "程序授权用 kind + connection + envPrefix 复用已登记的连接，不要求重填连接资料。先核实代号、类型及程序接收的变量。仅支持旧配置的项目不自动切换，若需重复录入应说明适配缺口。"
     private static let preflight = "按 sources[].sourceIndex（从 0 开始）一次说明全部阻塞项。仅对 no_valid_grant 主动说明程序、原因、源角色、读写范围和账号权限风险，请用户在 Komo 核对口令及期限，缺少时创建「程序授权」。已有程序授权先核对，不重复授权。其他问题按原因停止。用户确认处理后按原请求复检。"
     private static let tool = "database_read"
@@ -13,7 +13,7 @@ enum KomoMCP {
     private static var probeSchema: [String: Any] {
         [
             "name": probeTool,
-            "description": "仅在用户要求试连时按直接授权的读许可测试 MySQL 或受管 Redis。只返回连通性。已有适用固定脚本项目时用 program_check 预检全部数据源，不用试连代替。",
+            "description": "仅在用户要求试连时按直接授权的读许可测试 MySQL 或受管 Redis。只返回连通性。已有适用固定脚本项目时用 program_check 预检全部关系型数据源，不用试连代替。",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -91,6 +91,7 @@ enum KomoMCP {
     }
 
     private static let sessionID = UUID()
+    private static let redisGuide = "程序中的所有 Redis 由项目自管，sources 和 access 不列 Redis，Komo 不核验、不注入 Redis 变量。仅用 Redis 时无需调用程序工具，按用户要求由项目自行启动。旧请求返回 launchLocally=true 表示 Komo 未启动进程。此规则不改变 Agent 直接访问 Redis 的许可要求。"
     private static let batchGuide = "统一使用可信项目根目录作为 directory，脚本用目录内路径，无需逐文件确认。Python、Node 和 Ruby 脚本默认信任整个目录，含子目录和新增、修改的脚本。固定运行时、数据源及 access，批次号和摘要用 --batch、--sha256。独立运行指定唯一非敏感 idempotencyKey。回执不明先用 program_status 按键或 executionId 查询，再核对业务结果，禁止换键重跑。"
 
     private static func querySchema(_ name: String, _ description: String) -> [String: Any] {
@@ -114,15 +115,15 @@ enum KomoMCP {
         let source: [String: Any] = [
             "type": "object", "additionalProperties": false,
             "properties": [
-                "kind": ["type": "string", "enum": ConnectionKind.allCases.map(\.rawValue)],
+                "kind": ["type": "string", "enum": ConnectionKind.allCases.filter { $0.operations.contains(.program) }.map(\.rawValue)],
                 "envPrefix": field("登记模式专用，例如 KOMO_SOURCE。启动时注入此前缀加 _HOST、_PORT、_DATABASE、_USER、_PASSWORD。仅与 kind、connection、可选 purpose 同用，不传配置路径或值。"),
                 "config": field("配置模式专用。工作目录内相对路径，支持静态 JSON、.env、properties 或简单 YAML"),
-                "accountKey": field("账号字段名，嵌套键用点分隔。仅本机免密 Redis 可省略，默认 default"),
-                "passwordEnv": field("登记模式和本机免密 Redis 省略。配置模式受管数据源必须提供以 PASSWORD、PASS、PWD 或 SECRET 结尾的密码环境变量名"),
+                "accountKey": field("账号字段名，嵌套键用点分隔。配置模式必填"),
+                "passwordEnv": field("登记模式省略。配置模式受管数据源必须提供以 PASSWORD、PASS、PWD 或 SECRET 结尾的密码环境变量名"),
                 "urlKey": field("不含账号和密码的数据库 URL 或 JDBC URL 字段名，与分项字段二选一"),
                 "hostKey": field("主机字段名，分项方式必填"),
                 "portKey": field("端口字段名，省略时用数据库默认端口"),
-                "resourceKey": field("数据库名或 Redis 库编号字段名，分项方式必填。本机免密 Redis 省略时用 0"),
+                "resourceKey": field("数据库名字段名，分项方式必填"),
                 "connection": field("登记模式必填已确认的连接代号，须匹配类型。配置模式仅用于消除同目标歧义，仍须匹配完整目标"),
                 "purpose": field("仅覆盖该数据源的程序授权口令")
             ] as [String: Any],
@@ -147,8 +148,8 @@ enum KomoMCP {
         return [
             "name": launch ? "program_run" : "program_check",
             "description": launch
-                ? "仅在用户要求启动时运行已有本机项目。\(registeredSource)固定脚本项目须先通过 program_check，保持工作目录、全部数据源和口令不变，传原 command。\(batchGuide)启动时独立核验。仅本机免密 Redis 时返回 launchLocally=true，由 Agent 按原方式直接启动，Komo 未启动进程。其他情况首次启动确认，每次核验后按声明注入变量，返回 PID 仅表示进程已创建，须核对就绪状态或本次任务的输出、范围和结果。禁止临时脚本、数据库客户端或绕过拒绝。"
-                : "固定脚本项目先核实入口、环境、读写范围、密码注入和结果核对方式。\(registeredSource)预检全部数据源，不传 command，不试连、不取密码、不启动。\(preflight)全部通过且用户要求启动才用 program_run，首次启动确认，每次启动都由 Komo 重新核验。仅本机免密 Redis 时返回 launchLocally=true，无需 Komo 启动确认。",
+                ? "仅在用户要求启动时运行已有本机项目。\(registeredSource)固定脚本项目须先通过 program_check，保持工作目录、全部关系型数据源和口令不变，传原 command。\(batchGuide)启动时独立核验。\(redisGuide)首次启动确认，每次核验后按声明注入变量，返回 PID 仅表示进程已创建，须核对就绪状态或本次任务的输出、范围和结果。禁止临时脚本、数据库客户端或绕过拒绝。"
+                : "固定脚本项目先核实入口、环境、读写范围、密码注入和结果核对方式。\(registeredSource)预检全部关系型数据源，不传 command，不试连、不取密码、不启动。\(preflight)全部通过且用户要求启动才用 program_run，首次启动确认，每次启动都由 Komo 重新核验。\(redisGuide)",
             "inputSchema": ["type": "object", "additionalProperties": false, "properties": properties,
                             "required": launch ? ["directory", "sources", "command"] : ["directory", "sources"]] as [String: Any],
             "annotations": ["readOnlyHint": !launch, "destructiveHint": launch, "openWorldHint": launch]
@@ -245,14 +246,14 @@ enum KomoMCP {
                 "instructions": """
                     Komo 只管理数据库。Git、GitHub 和普通 API 调用不查 Komo，不索要许可或口令。
                     本机免密 Redis（仅 localhost、127.0.0.1、::1，排除代理和隧道）例外。Agent 可按用户要求直接免密访问，不查许可、不带认证、不跟随重定向。要求认证或目标不明时停止。
-                    只用本机免密 Redis 的程序由 Agent 正常启动，无需 Komo 确认。核验项目配置时，该源保留 kind、config 和目标键名，省略 passwordEnv、connection 和单项 purpose。launchLocally=true 表示尚未启动，用户要求启动时按原方式运行。
+                    \(redisGuide)
                     Komo 只有直接授权和程序授权。普通查询和单次变更按直接授权用相应数据库工具。\(route)
                     查看项目 AGENTS.md、README 和固定入口。核实环境、实际读写范围、全部生效数据源、密码注入和结果核对方式。依赖旧凭据或目标不明的项目不适用，不擅自改造。先向用户说明选择理由。
                     \(registeredSource)只有配置模式才传相对配置路径、目标键名和密码变量名。不要猜测代号。项目未适配不代表缺许可。
                     固定项目需要独立的程序授权，已有读写许可不能替代。\(preflight)
                     以下规则适用于其他数据库。MySQL 和受管 Redis 仅在用户要求试连时用 database_probe，需要读许可。禁止用它执行查询。
                     PostgreSQL 和 SQL Server 只读使用 database_read，每页由桌面端独立核验。SQL Server 只支持当前库只读查询，可绑定 parameters，检查 truncated，按稳定键翻页，不共享快照。仅 PostgreSQL 写入使用 database_write，结构变更使用 database_ddl。三者独立授权，每次只传一条语句。只有 committed=true 才算提交成功。commit_unknown 或响应中断时停止并核对结果，不自动重试。
-                    全部预检通过也不等于已获启动指令。仅在用户要求启动时用 program_run，核对本次输出与范围。使用原启动参数和预检时的全部数据源。只核验用 program_check。不得传连接值或凭据，不可用于直接查库。混合项目仍须声明全部数据源，首次启动由用户在 Komo 确认。相同程序和范围跨会话免弹窗，每次启动仍须回到 Komo 核验许可，取消、超时或结果不明时不要自动重试。
+                    全部预检通过也不等于已获启动指令。仅在用户要求启动时用 program_run，核对本次输出与范围。使用原启动参数和预检时的全部关系型数据源。只核验用 program_check。不得传连接值或凭据，不可用于直接查库。混合项目仍须声明全部关系型数据源，首次启动由用户在 Komo 确认。相同程序和范围跨会话免弹窗，每次启动仍须回到 Komo 核验许可，取消、超时或结果不明时不要自动重试。
                     SQL Server 返回证书错误时停止并按 nextAction 引导用户在 Komo 核对。只有用户可在桌面端指定证书。不要请求证书、指纹或私钥，不换口令或自动重试。
                     \(batchGuide)
                     用户提供的口令原样传入 purpose。直接授权默认 check，程序授权默认 program。程序的实际权限由数据库账号决定。许可被拒绝或工具不可用时停止并说明原因。

@@ -137,7 +137,7 @@ final class ProgramRuns: @unchecked Sendable {
     }
 
     func run(_ request: ProgramRequest, launch: ProgramLaunch = ProgramLaunch()) throws -> [String: Any] {
-        guard request.command != nil, !request.sources.allSatisfy(\.requestsLocalRedis) else {
+        guard request.command != nil, request.sources.contains(where: { $0.kind != .redis }) else {
             return try launch.perform(request)
         }
         guard request.idempotencyKey.map(ProgramRequest.validKey) ?? true else { throw DatabaseReadError("invalid_request") }
@@ -145,13 +145,14 @@ final class ProgramRuns: @unchecked Sendable {
         payload.sessionID = nil
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        let hash = Data(SHA256.hash(data: try encoder.encode(payload)))
+        let hash = Data(SHA256.hash(data: try encoder.encode(payload.managedRequest())))
+        let legacyHash = Data(SHA256.hash(data: try encoder.encode(payload)))
         let id = UUID()
         let key = request.idempotencyKey.map(Self.hash)
         let previous: Record? = try lock.withLock {
             try load()
             if let key, let old = records.first(where: { $0.key == key }) {
-                guard old.request == hash else { throw DatabaseReadError("idempotency_conflict") }
+                guard old.request == hash || old.request == legacyHash else { throw DatabaseReadError("idempotency_conflict") }
                 return old
             }
             // Prune only unkeyed completed history. Never evict a deduplication key to make room.

@@ -24,7 +24,7 @@ final class ProgramLaunchTests: XCTestCase {
         file = PermitFile(directory: root.appending(path: "vault"))
         let db = PermitConnection(alias: "demo", target: ConnectionTarget(kind: .postgresql, address: "localhost:5432",
             resource: "sample", account: "reader"), credentialID: UUID())
-        let cache = PermitConnection(alias: "cache", target: ConnectionTarget(kind: .redis, address: "localhost",
+        let cache = PermitConnection(alias: "cache", target: ConnectionTarget(kind: .mysql, address: "localhost",
             resource: "0", account: "default"), credentialID: UUID())
         registry.connections = [db, cache]
         for connection in registry.connections {
@@ -38,12 +38,12 @@ final class ProgramLaunchTests: XCTestCase {
           url: jdbc:postgresql://LOCALHOST/sample?sslmode=require
           user: reader
         """.write(to: root.appending(path: "app.yml"), atomically: true, encoding: .utf8)
-        try #"{"cache":{"host":"localhost","port":6379,"index":0,"user":"default"}}"#
+        try #"{"cache":{"host":"localhost","port":3306,"index":0,"user":"default"}}"#
             .write(to: root.appending(path: "config.json"), atomically: true, encoding: .utf8)
         request = ProgramRequest(directory: root.path, sources: [
             ProgramSource(kind: .postgresql, config: "app.yml", accountKey: "db.user", passwordEnv: "DB_PASSWORD",
                           urlKey: "db.url"),
-            ProgramSource(kind: .redis, config: "config.json", accountKey: "cache.user", passwordEnv: "CACHE_PASSWORD",
+            ProgramSource(kind: .mysql, config: "config.json", accountKey: "cache.user", passwordEnv: "CACHE_PASSWORD",
                           hostKey: "cache.host", portKey: "cache.port", resourceKey: "cache.index")
         ], command: ["/usr/bin/true"])
     }
@@ -63,10 +63,10 @@ final class ProgramLaunchTests: XCTestCase {
 
     func testRegisteredSourcesUseDesktopTargetsOnlyAfterConfirmation() throws {
         let sources = [ProgramSource(kind: .postgresql, connection: "demo", envPrefix: "KOMO_LEFT"),
-                       ProgramSource(kind: .redis, connection: "cache", envPrefix: "KOMO_RIGHT")]
+                       ProgramSource(kind: .mysql, connection: "cache", envPrefix: "KOMO_RIGHT")]
         var input = ProgramRequest(directory: root.path, sources: sources)
         let decoded = try ProgramRequest.decode(JSONEncoder().encode(input), launch: false)
-        XCTAssertFalse(sources[1].requestsLocalRedis)
+        XCTAssertEqual(sources[1].kind, .mysql)
         let ready = try runner.perform(decoded)
         XCTAssertEqual(Set(ready.keys), ["decision", "count"])
         XCTAssertEqual(ready["count"] as? Int, 2)
@@ -85,7 +85,7 @@ final class ProgramLaunchTests: XCTestCase {
             XCTAssertEqual(env["KOMO_LEFT_USER"], "reader")
             XCTAssertEqual(env["KOMO_LEFT_PASSWORD"], self.registry.connections[0].credentialID?.uuidString)
             XCTAssertEqual(env["KOMO_RIGHT_DATABASE"], "0")
-            XCTAssertEqual(env["KOMO_RIGHT_PORT"], "6379")
+            XCTAssertEqual(env["KOMO_RIGHT_PORT"], "3306")
             XCTAssertEqual(env["KOMO_RIGHT_PASSWORD"], self.registry.connections[1].credentialID?.uuidString)
             return 42
         }
@@ -142,7 +142,7 @@ final class ProgramLaunchTests: XCTestCase {
         reject([legacy])
         reject([ProgramSource(kind: .mysql, connection: "demo", envPrefix: "KOMO_LEFT")], "target_not_found")
         reject([ProgramSource(kind: .postgresql, connection: "missing", envPrefix: "KOMO_LEFT")], "target_not_found")
-        reject([ProgramSource(kind: .redis, envPrefix: "KOMO_LEFT")])
+        reject([ProgramSource(kind: .mysql, envPrefix: "KOMO_LEFT")])
         for prefix in ["", "DYLD_IMAGE", "KOMO_X=", "KOMO_X\n", "KOMO_"] {
             source.envPrefix = prefix
             reject([source])
@@ -165,103 +165,99 @@ final class ProgramLaunchTests: XCTestCase {
         XCTAssertEqual(reads, 0)
     }
 
-    func testOnlyLocalRedisReturnsToCallerWithoutConfirmationOrCredentials() throws {
-        registry.connections = []
-        registry.grants = []
-        registry = try file.save(registry)
-        for host in ["localhost", "LOCALHOST", "127.0.0.1", "::1", "[::1]"] {
-            let source = try localSource(host)
-            let target = try source.target(in: root.resolvingSymlinksInPath())
-            XCTAssertEqual(target.resource, "0")
-            XCTAssertEqual(target.account, "default")
-            for command in [nil, ["/usr/bin/true"]] {
-                let input = ProgramRequest(directory: root.path, sources: [source, source], command: command)
-                let decoded = try ProgramRequest.decode(JSONEncoder().encode(input), launch: command != nil)
-                let result = try runner.perform(decoded) { _, _ in XCTFail("Desktop must not launch"); return 1 }
-                XCTAssertEqual(result["decision"] as? String, "allowed")
-                XCTAssertEqual(result["launchLocally"] as? Bool, true)
-                XCTAssertEqual(result["count"] as? Int, 2)
-                XCTAssertNil(result["pid"])
-            }
+    func testRedisOnlyNeverReadsConfigGrantSecretsOrStartsProcess() throws {
+        let sources = [ProgramSource(kind: .redis),
+                       ProgramSource(kind: .redis, config: "missing.yml", passwordEnv: "CACHE_PASSWORD"),
+                       ProgramSource(kind: .redis, connection: "missing", envPrefix: "KOMO_CACHE")]
+        let missing = PermitFile(directory: root.appending(path: "never-created"))
+        let database = DatabaseRead(file: missing, credentialExists: { _ in XCTFail(); return false },
+                                    readCredential: { _ in XCTFail(); return "" })
+        let launch = ProgramLaunch(database: database, confirm: { _ in XCTFail(); return false })
+        let runs = ProgramRuns(directory: root.appending(path: "unused"))
+        for command in [nil, ["/usr/bin/true"]] {
+            let input = ProgramRequest(directory: root.path, sources: sources, command: command)
+            let result = try runs.run(input, launch: launch)
+            XCTAssertEqual(result["launchLocally"] as? Bool, true)
+            XCTAssertNil(result["pid"])
+            XCTAssertNil(result["executionId"])
         }
-        XCTAssertEqual(approvals + reads, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appending(path: "unused").path))
     }
 
-    func testLocalRedisMixedWithManagedSourcesKeepsConfirmationAndPause() throws {
-        let local = try localSource()
-        let db = request.sources[0]
-        request = ProgramRequest(directory: root.path, sources: [local, db], command: ["/usr/bin/true"])
-        denied("launch_not_confirmed", using: ProgramLaunch(database: runner.database, confirm: { _ in false }))
-        XCTAssertEqual(reads, 0)
-        let result = try runner.perform(request) { review, env in
-            XCTAssertTrue(review.mappings[0].contains("不注入密码"))
+    func testLegacyRedisProgramGrantIsHistoricalAndNeverInjectsCredentials() throws {
+        let redis = PermitConnection(alias: "old-cache", target: ConnectionTarget(kind: .redis,
+            address: "example.invalid:6379", resource: "0", account: "default"), credentialID: UUID())
+        let old = PermitGrant(connectionID: redis.id, targetRevision: redis.targetRevision, operation: .program,
+            purpose: "program", source: "fixture", expiresAt: .now.addingTimeInterval(600),
+            grantedAt: .now.addingTimeInterval(-1))
+        registry.connections.append(redis)
+        registry.grants.append(old)
+        registry = try file.save(registry)
+        let loaded = try file.load()
+        let grant = try XCTUnwrap(loaded.grants.first { $0.id == old.id })
+        XCTAssertFalse(grant.isCurrent(for: redis, at: .now))
+        XCTAssertEqual(loaded.decision(for: grant.request(for: redis.alias), at: .now) { _ in
+            XCTFail("No Redis credential lookup expected")
+            return true
+        }, .wrongOperation)
+        request.sources[1] = ProgramSource(kind: .redis, connection: redis.alias, envPrefix: "KOMO_CACHE")
+        _ = try runner.perform(request) { review, env in
+            XCTAssertEqual(review.mappings.count, 1)
             XCTAssertEqual(Set(env.keys), ["DB_PASSWORD"])
             return 12
         }
-        XCTAssertNil(result["launchLocally"])
-        XCTAssertEqual(result["pid"] as? Int32, 12)
-        XCTAssertEqual(approvals, 1)
         XCTAssertEqual(reads, 1)
+    }
+
+    func testMixedRedisIgnoredBeforeConfigAndTrustWithoutMaskingOtherGrants() throws {
+        let db = request.sources[0]
+        let redis = ProgramSource(kind: .redis, config: "missing", passwordEnv: "DB_PASSWORD")
+        let registered = ProgramSource(kind: .redis, connection: "cache", envPrefix: "KOMO_CACHE")
+        let command = ["/usr/bin/true"]
+        request = ProgramRequest(directory: root.path, sources: [redis, db], command: command, access: [.readWrite, .readOnly])
+        denied("launch_not_confirmed", using: ProgramLaunch(database: runner.database, confirm: { _ in false }))
+        XCTAssertEqual(reads, 0)
+        for sources in [[redis, db], [db], [registered, db, redis]] {
+            request.sources = sources
+            request.access = sources.map { $0.kind == .redis ? .readWrite : .readOnly }
+            _ = try runner.perform(request) { review, env in
+                XCTAssertEqual(review.mappings.count, 1)
+                XCTAssertTrue(review.mappings[0].contains("声明只读"))
+                XCTAssertEqual(Set(env.keys), ["DB_PASSWORD"])
+                return 12
+            }
+        }
+        XCTAssertEqual(approvals, 1)
+        XCTAssertEqual(reads, 3)
         registry.grants[0].pausedAt = .now
         registry = try file.save(registry)
         denied("paused")
-        XCTAssertEqual(approvals, 1)
-        XCTAssertEqual(reads, 1)
+        request.command = nil
+        request.access = nil
+        XCTAssertThrowsError(try runner.perform(request)) {
+            XCTAssertEqual(($0 as? DatabaseReadError)?.checks, [.projectRedis, .paused, .projectRedis])
+        }
+        XCTAssertEqual(reads, 3)
     }
 
-    func testLocalRedisRejectsRemoteTargetsCredentialsAndOtherEngines() throws {
-        for host in ["redis.example", "localhost.example", "0.0.0.0", "127.0.0.1:6379", "::2", "localhost@other",
-                     "localhost\nREDIS_PASSWORD=fixture", "localhost\nREDIS_USER=other"] {
-            request = ProgramRequest(directory: root.path, sources: [try localSource(host)])
-            denied("invalid_target_config")
-        }
+    func testRedisHasNoEffectOnIdempotency() throws {
+        request.idempotencyKey = "redis-ignore"
+        let runs = ProgramRuns(directory: root.appending(path: "runs"))
+        let original = try runs.run(request, launch: runner)
+        request.sources.append(ProgramSource(kind: .redis, config: "unavailable.yml"))
+        let replay = try runs.run(request, launch: runner)
+        XCTAssertEqual(replay["replayed"] as? Bool, true)
+        XCTAssertEqual(replay["executionId"] as? String, original["executionId"] as? String)
+        XCTAssertEqual(reads, 2)
+    }
+
+    func testMissingPasswordForRelationalSourceStillRejected() throws {
         for kind in [ConnectionKind.postgresql, .sqlServer, .mysql] {
-            request = ProgramRequest(directory: root.path, sources: [
-                ProgramSource(kind: kind, config: ".env", hostKey: "REDIS_HOST")])
+            request = ProgramRequest(directory: root.path, sources: [try localSource(),
+                ProgramSource(kind: kind, config: ".env", hostKey: "HOST")])
             denied("invalid_request")
         }
-        var local = try localSource()
-        local.connection = "cache"
-        request = ProgramRequest(directory: root.path, sources: [local])
-        denied("invalid_request")
         XCTAssertEqual(approvals + reads, 0)
-    }
-
-    func testLocalRedisURLAndNestedPasswordFields() throws {
-        let path = root.appending(path: "cache.json")
-        let source = ProgramSource(kind: .redis, config: "cache.json", urlKey: "cache.url")
-        request = ProgramRequest(directory: root.path, sources: [source])
-        for url in ["redis://localhost", "redis://[::1]:6380/2", "redis://127.0.0.1/0"] {
-            try JSONSerialization.data(withJSONObject: ["cache": ["url": url, "password": ""]]).write(to: path)
-            XCTAssertEqual(try runner.perform(request)["launchLocally"] as? Bool, true)
-        }
-        for url in ["redis://localhost.other/0", "redis://redis.example/0", "redis://default:fixture@localhost/0",
-                    "redis://localhost/0?password=x", "redis://localhost:99999", "redis://localhost/-1"] {
-            try JSONSerialization.data(withJSONObject: ["cache": ["url": url]]).write(to: path)
-            denied("invalid_target_config")
-        }
-        try JSONSerialization.data(withJSONObject: ["cache": ["url": "redis://localhost", "password": "fixture"]]).write(to: path)
-        denied("invalid_target_config")
-        XCTAssertEqual(approvals + reads, 0)
-    }
-
-    func testManagedLoopbackRedisNeverFallsBackToLocalAfterDenial() throws {
-        request = ProgramRequest(directory: root.path, sources: [request.sources[1]], command: ["/usr/bin/true"])
-        registry.grants[1].pausedAt = .now
-        registry = try file.save(registry)
-        denied("paused")
-        XCTAssertEqual(approvals + reads, 0)
-    }
-
-    func testMixedLocalRedisIsRecheckedBeforeReadingManagedPassword() throws {
-        request = ProgramRequest(directory: root.path, sources: [request.sources[0], try localSource()],
-                                 command: ["/usr/bin/true"])
-        let change = ProgramLaunch(database: runner.database, confirm: { _ in
-            _ = try? self.localSource("other.example")
-            return true
-        })
-        denied("invalid_target_config", using: change)
-        XCTAssertEqual(reads, 0)
     }
 
     func testMCPForwardsPasswordlessSourceAndReturnsExplicitLocalLaunch() throws {
@@ -285,14 +281,15 @@ final class ProgramLaunchTests: XCTestCase {
             let reply = KomoMCP.respond(data, runQuery: client.databaseRead, program: client.program)
             let result = try XCTUnwrap((reply?["result"] as? [String: Any])?["structuredContent"] as? [String: Any])
             XCTAssertEqual(result["launchLocally"] as? Bool, true)
-            XCTAssertEqual(Set(result.keys), ["decision", "count", "launchLocally"])
+            XCTAssertEqual(result["ignoredRedisCount"] as? Int, 1)
+            XCTAssertEqual(result["count"] as? Int, 0)
         }
     }
 
     func testProgramHasSeparateControlsAndPauseState() {
         for kind in ConnectionKind.allCases {
             XCTAssertEqual(kind.directOperations, kind == .redis ? [.read, .write] : [.read, .write, .ddl])
-            XCTAssertEqual(kind.operations, kind.directOperations + [.program])
+            XCTAssertEqual(kind.operations, kind == .redis ? kind.directOperations : kind.directOperations + [.program])
         }
         var direct = registry.grants[0]
         direct.id = UUID()
@@ -308,7 +305,7 @@ final class ProgramLaunchTests: XCTestCase {
     }
 
     func testProgramIsIndependentForAllKindsAndDefaultsDoNotCross() throws {
-        for kind in ConnectionKind.allCases { XCTAssertTrue(kind.operations.contains(.program)) }
+        for kind in ConnectionKind.allCases { XCTAssertEqual(kind.operations.contains(.program), kind != .redis) }
         for operation in PermitOperation.allCases {
             let input = Data("{\"connection\":\"demo\",\"operation\":\"\(operation.rawValue)\"}".utf8)
             let permit = try JSONDecoder().decode(PermitRequest.self, from: input)
@@ -381,7 +378,7 @@ final class ProgramLaunchTests: XCTestCase {
     }
 
     func testLaterMissingGrantsAreNotMaskedByFirstFailure() throws {
-        let summary = DatabaseReadError("paused", checks: [.paused, .ready, .grant, .localRedis, .grant, .credential]).response
+        let summary = DatabaseReadError("paused", checks: [.paused, .ready, .grant, .projectRedis, .grant, .credential]).response
         XCTAssertEqual(summary["decision"] as? String, "paused")
         XCTAssertEqual(summary["grantReviewIndexes"] as? [Int], [2, 4])
         XCTAssertEqual(summary["otherBlockingIndexes"] as? [Int], [0, 5])
@@ -392,7 +389,7 @@ final class ProgramLaunchTests: XCTestCase {
     }
 
     func testOtherPreflightFailuresNeverSuggestNewProgramGrants() throws {
-        let checks: [ProgramSourceCheck] = [.ready, .localRedis, .disabled, .config, .missing, .ambiguous, .invalid, .credential, .paused]
+        let checks: [ProgramSourceCheck] = [.ready, .projectRedis, .disabled, .config, .missing, .ambiguous, .invalid, .credential, .paused]
         let summary = DatabaseReadError("capability_disabled", checks: checks).response
         XCTAssertEqual(summary["grantReviewIndexes"] as? [Int], [])
         XCTAssertEqual(summary["otherBlockingIndexes"] as? [Int], Array(2...8))
@@ -431,7 +428,7 @@ final class ProgramLaunchTests: XCTestCase {
         XCTAssertEqual(payload["decision"] as? String, "no_valid_grant")
         let items = try XCTUnwrap(payload["sources"] as? [[String: Any]])
         XCTAssertEqual(items.compactMap { $0["sourceIndex"] as? Int }, [0, 1, 2])
-        XCTAssertEqual(items.compactMap { $0["status"] as? String }, ["no_valid_grant", "paused", "local_redis"])
+        XCTAssertEqual(items.compactMap { $0["status"] as? String }, ["no_valid_grant", "paused", "project_redis"])
         XCTAssertEqual(items.compactMap { ($0["nextAction"] as? String)?.contains("创建") }, [true, false, false])
         let text = String(decoding: try JSONSerialization.data(withJSONObject: result), as: UTF8.self)
         for secret in [root.path, "demo", "cache", "localhost", "reader", "DB_PASSWORD", "app.yml", "sample"] {
@@ -440,7 +437,7 @@ final class ProgramLaunchTests: XCTestCase {
         registry.grants[0].revokedAt = nil
         registry.grants[1].pausedAt = nil
         registry = try file.save(registry)
-        XCTAssertEqual(try client.program(check)["count"] as? Int, 3)
+        XCTAssertEqual(try client.program(check)["count"] as? Int, 2)
         registry.grants[1].pausedAt = .now
         registry = try file.save(registry)
         XCTAssertThrowsError(try client.program(request)) {
@@ -453,7 +450,7 @@ final class ProgramLaunchTests: XCTestCase {
         var missing = request.sources[0]
         missing.connection = "different"
         missing.passwordEnv = "OTHER_PASSWORD"
-        let invalid = ProgramSource(kind: .redis, config: "absent.env", hostKey: "HOST")
+        let invalid = ProgramSource(kind: .mysql, config: "absent.env", accountKey: "USER", passwordEnv: "ABSENT_PASSWORD", hostKey: "HOST")
         let check = ProgramRequest(directory: root.path, sources: request.sources + [missing, invalid])
         registry.connections[1].setEnabled(false, for: PermitCapability(operation: .program))
         registry = try file.save(registry)

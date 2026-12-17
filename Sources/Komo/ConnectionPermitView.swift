@@ -164,7 +164,7 @@ private struct AuthorizationGuide: View {
     private let terms = [
         ("连接", "在 Komo 登记一次，Agent 只需指定连接代号。"),
         ("直接授权", "盾牌入口。Komo 分别核验读、写、DDL 许可并执行操作。默认口令 check。"),
-        ("程序授权", "播放入口。程序复用已登记的连接，每次启动都核验所有受管数据源。默认口令 program。"),
+        ("程序授权", "仅用于关系型数据库，每次启动核验许可。Redis 由项目自管。默认口令 program。"),
         ("许可", "授权产生的记录。读、写、DDL 和程序运行互不替代。"),
         ("口令", "用于匹配许可的用途标识，与数据库密码分开。"),
         ("预检", "只检查目标、许可和凭据登记，不取密码、不试连，也不启动程序。"),
@@ -660,11 +660,13 @@ struct ConnectionPermitView: View {
                 editor = .grant(GrantEdit(connection: connection))
             }
             .disabled(!connection.canAuthorize)
-            ActionIconButton(title: "程序授权", symbol: "play.rectangle",
-                             tip: connection.canAuthorize ? "程序授权 · 首次启动确认，每次核验许可" : "补全连接资料后可授权") {
-                editor = .grant(GrantEdit(connection: connection, initialOperation: .program))
+            if connection.target.kind.operations.contains(.program) {
+                ActionIconButton(title: "程序授权", symbol: "play.rectangle",
+                                 tip: connection.canAuthorize ? "程序授权 · 首次启动确认，每次核验许可" : "补全连接资料后可授权") {
+                    editor = .grant(GrantEdit(connection: connection, initialOperation: .program))
+                }
+                .disabled(!connection.canAuthorize)
             }
-            .disabled(!connection.canAuthorize)
             ActionIconButton(title: connection.paused ? "取消连接暂停" : "暂停连接",
                              symbol: connection.paused ? "play.fill" : "pause.fill") {
                 updateRegistry { registry in
@@ -917,6 +919,7 @@ struct ConnectionPermitView: View {
         let status: String
         if grant.revokedAt != nil { status = "已收回或替换" }
         else if grant.targetRevision != connection.targetRevision { status = "目标已变更" }
+        else if grant.operation == .program && connection.target.kind == .redis { status = "已停用 · Redis 由项目自管" }
         else if grant.expiresAt <= now { status = "已到期" }
         else if !connection.isEnabled(grant.capability) { status = "已停用" }
         else { status = "尚未生效" }

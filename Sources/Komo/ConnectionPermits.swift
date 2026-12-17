@@ -12,7 +12,7 @@ enum ConnectionKind: String, CaseIterable, Codable, Identifiable {
         self == .redis ? [.read, .write] : [.read, .write, .ddl]
     }
 
-    var operations: [PermitOperation] { directOperations + [.program] }
+    var operations: [PermitOperation] { self == .redis ? directOperations : directOperations + [.program] }
 
     var defaultPort: Int {
         switch self {

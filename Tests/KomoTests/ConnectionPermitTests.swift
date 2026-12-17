@@ -492,7 +492,7 @@ final class ConnectionPermitTests: XCTestCase {
                 let grant = PermitGrant(connectionID: connection.id, targetRevision: connection.targetRevision,
                                         operation: operation, purpose: "check", source: "fixture",
                                         expiresAt: now.addingTimeInterval(30), grantedAt: now)
-                let supported = kind != .redis || operation != .ddl
+                let supported = kind != .redis || [.read, .write].contains(operation)
                 XCTAssertEqual(registry.applyGrant(grant, replacing: nil, at: now), supported)
                 if !supported { registry.grants.append(grant) }
                 let request = grant.request(for: connection.alias)

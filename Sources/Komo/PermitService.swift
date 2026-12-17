@@ -74,12 +74,21 @@ struct PermitServiceClient {
 
     func program(_ request: ProgramRequest) throws -> [String: Any] {
         let reply = try send(.program(request))
+        let ignored = request.sources.filter { $0.kind == .redis }.count
+        func message(_ result: [String: Any]) -> [String: Any] {
+            guard ignored > 0 else { return result }
+            var value = result
+            value["ignoredRedisCount"] = ignored
+            value["nextAction"] = "Redis 由项目自管，未校验或注入 Redis 凭据。不代表已有 Redis 直接访问许可。"
+            if value["count"] != nil { value["count"] = request.sources.count - ignored }
+            return value
+        }
         guard let code = reply["decision"] as? String else { throw IPC.unavailable }
         if request.command != nil, reply["executionId"] != nil {
             var record = try execution(reply)
             guard record["result"] as? String == code else { throw IPC.unavailable }
             record["decision"] = code
-            return record
+            return message(record)
         }
         if let raw = reply["sourceDecisions"] {
             guard request.command == nil, let codes = raw as? [String], codes.count == request.sources.count,
@@ -92,16 +101,16 @@ struct PermitServiceClient {
         }
         guard code == "allowed" else { throw DatabaseReadError(code) }
         if reply["launchLocally"] as? Bool == true {
-            guard !request.sources.isEmpty, request.sources.allSatisfy(\.requestsLocalRedis),
+            guard !request.sources.isEmpty, request.sources.allSatisfy({ $0.kind == .redis }),
                   reply["pid"] == nil, reply["count"] as? Int == request.sources.count else { throw IPC.unavailable }
-            return ["decision": code, "count": request.sources.count, "launchLocally": true]
+            return message(["decision": code, "count": request.sources.count, "launchLocally": true])
         }
         if request.command != nil {
             guard let pid = reply["pid"] as? Int, pid > 0 else { throw IPC.unavailable }
-            return ["decision": code, "pid": pid]
+            return message(["decision": code, "pid": pid])
         }
         guard let count = reply["count"] as? Int, count == request.sources.count else { throw IPC.unavailable }
-        return ["decision": code, "count": count]
+        return message(["decision": code, "count": count])
     }
 
     private func execution(_ raw: [String: Any]) throws -> [String: Any] {
