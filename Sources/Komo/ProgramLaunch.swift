@@ -22,11 +22,20 @@ struct ProgramRequest: Codable {
                 : ["directory", "sources", "purpose"]),
               !object.keys.contains("idempotencyKey") || object["idempotencyKey"] is String,
               !object.keys.contains("access") || object["access"] is [String],
-              let sources = object["sources"] as? [[String: String]],
-              sources.allSatisfy({ Set($0.keys).isSubset(of: [
-                  "kind", "config", "envPrefix", "accountKey", "passwordEnv", "urlKey", "hostKey", "portKey",
-                  "resourceKey", "connection", "purpose"
-              ]) }),
+              let sources = object["sources"] as? [[String: Any]],
+              sources.allSatisfy({ source in
+                  let fields = source.filter { $0.key != "springBoot" }
+                  guard fields.values.allSatisfy({ $0 is String }), Set(fields.keys).isSubset(of: [
+                      "kind", "config", "envPrefix", "accountKey", "passwordEnv", "urlKey", "hostKey", "portKey",
+                      "resourceKey", "connection", "purpose"
+                  ]) else { return false }
+                  guard let spec = source["springBoot"] else { return true }
+                  guard let binding = spec as? [String: Any] else { return false }
+                  return binding.allSatisfy { key, value in
+                      key == "primary" ? !(value is NSNull) :
+                          ["binding", "name", "jdbcOptionsProfile"].contains(key) && value is String
+                  }
+              }),
               !object.keys.contains("purpose") || object["purpose"] is String,
               launch == object.keys.contains("command"),
               let request = try? JSONDecoder().decode(Self.self, from: data),
@@ -58,12 +67,13 @@ struct ProgramRequest: Codable {
         }
         let variables = sources.compactMap(\.passwordVariable)
         var isDirectory: ObjCBool = false
+        try SpringBinding.validate(sources)
         guard directory.hasPrefix("/"), clean(directory),
               FileManager.default.fileExists(atPath: directory, isDirectory: &isDirectory), isDirectory.boolValue,
               (1...16).contains(sources.count),
               Set(variables).count == variables.count,
               sources.allSatisfy({ source in
-                  if source.envPrefix != nil { return source.isValidRegistrationRequest }
+                  if source.registered { return source.isValidRegistrationRequest }
                   guard let config = source.config, clean(config) else { return false }
                   guard let variable = source.passwordEnv, source.accountKey != nil else { return false }
                   return variable.wholeMatch(of: /[A-Za-z_][A-Za-z0-9_]{0,127}/) != nil &&
@@ -159,11 +169,13 @@ struct ProgramLaunch {
         let mappings: [String]
         var project: String? = nil
         var sessionAvailable = false
+        var port: UInt16?
+        var buildDigest: Data?
         var cancelled: @Sendable () -> Bool = { false }
     }
 
     let database: DatabaseRead
-    enum Mode: Int, Sendable { case grant, session, once }
+    enum Mode: Int, Sendable { case grant, session, once, timeout, busy }
     private static let desktop = UUID()
     // A second concurrent batch must observe the first decision before requesting another prompt.
     private static let approvalGate = NSLock()
@@ -181,7 +193,7 @@ struct ProgramLaunch {
     private func resolve(_ request: ProgramRequest, root: URL) throws -> [Binding] {
         // Read project files before taking the authorization snapshot, including on both launch rechecks.
         let targets = request.sources.map { source in
-            Result { source.envPrefix == nil ? try source.target(in: root) : nil }
+            Result { source.registered ? nil : try source.target(in: root) }
         }
         let registry = try? database.file.load()
         let now = Date()
@@ -194,7 +206,7 @@ struct ProgramLaunch {
                 if let target {
                     return (source.connection == nil || record.alias == source.connection) && record.target.matchesProgram(target)
                 }
-                return source.envPrefix != nil && record.alias == source.connection && record.target.kind == source.kind
+                return source.registered && record.alias == source.connection && record.target.kind == source.kind
             }
             guard matches.count == 1, let record = matches.first else {
                 throw DatabaseReadError(matches.isEmpty ? "target_not_found" : "ambiguous_target")
@@ -206,7 +218,8 @@ struct ProgramLaunch {
             guard let id = record.credentialID, let grant = registry.grants.first(where: {
                 $0.operation == .program && $0.purpose == purpose && !$0.isPaused && $0.isCurrent(for: record, at: now)
             }) else { throw DatabaseReadError("no_valid_grant") }
-            let parameters = try source.envPrefix.map { try record.target.programEnvironment(prefix: $0) } ?? [:]
+            let parameters = try source.springBoot?.properties(for: record.target)
+                ?? source.envPrefix.map { try record.target.programEnvironment(prefix: $0) } ?? [:]
             return .managed(Managed(variable: variable, parameters: parameters, id: record.id, revision: record.targetRevision,
                                     credential: id, alias: record.alias, target: record.target, grant: grant.id))
         }
@@ -215,17 +228,20 @@ struct ProgramLaunch {
         guard request.command == nil else { return try request.sources.indices.map(bind) }
         var bindings = [Binding]()
         var checks = [ProgramSourceCheck]()
+        var issues = [ProgramIssue?]()
         for index in request.sources.indices {
             do {
                 bindings.append(try bind(index))
                 checks.append(.ready)
+                issues.append(nil)
             } catch let error as DatabaseReadError {
                 guard let check = ProgramSourceCheck(rawValue: error.code), check.blocksLaunch else { throw error }
                 checks.append(check)
+                issues.append(error.issues.first ?? nil)
             }
         }
         if let first = checks.first(where: \.blocksLaunch) {
-            throw DatabaseReadError(first.rawValue, checks: checks)
+            throw DatabaseReadError(first.rawValue, checks: checks, issues: issues)
         }
         return bindings
     }
@@ -238,6 +254,14 @@ struct ProgramLaunch {
         return "\(info.st_dev):\(info.st_ino):\(info.st_size):\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec):\(info.st_ctimespec.tv_sec):\(info.st_ctimespec.tv_nsec)"
     }
 
+    private func archiveDigest(_ archive: URL) throws -> Data {
+        guard let file = try? FileHandle(forReadingFrom: archive) else { throw DatabaseReadError("target_changed") }
+        defer { try? file.close() }
+        var hash = SHA256()
+        while let data = try file.read(upToCount: 1_048_576), !data.isEmpty { hash.update(data: data) }
+        return Data(hash.finalize())
+    }
+
     private struct LaunchIdentity: Encodable {
         let request: ProgramRequest
         let bindings: [Binding]
@@ -246,19 +270,34 @@ struct ProgramLaunch {
         let projectPolicy: String?
     }
 
-    private func fingerprint(_ request: ProgramRequest, _ bindings: [Binding], _ root: URL) throws -> (digest: Data, summary: String?) {
+    private func fingerprint(_ request: ProgramRequest, _ bindings: [Binding], _ root: URL) throws -> (digest: Data, summary: String?, entry: String?) {
         guard let command = request.command else { throw DatabaseReadError("invalid_request") }
         var request = request
         request.idempotencyKey = nil
         request.sessionID = nil
         var files = [command[0]: try executableID(command[0])]
         let policy = try ProjectScope.identity(command: command, root: root)
+        if request.sources.contains(where: { $0.springBoot != nil }) {
+            // Command-line configuration can take precedence over injected credentials.
+            guard policy != nil, (command[0] as NSString).lastPathComponent == "java" else {
+                throw DatabaseReadError("invalid_project_scope")
+            }
+        }
         var summary: String?
+        var javaEntry: String?
         if policy != nil {
             request.directory = root.path
             request.purpose = request.purpose ?? PermitOperation.program.defaultPurpose
-            request.command = [command[0]]
-            summary = "信任整个项目目录（含子目录）。新增或修改的脚本也能使用这些连接。"
+            if (command[0] as NSString).lastPathComponent == "java", let jar = command.firstIndex(of: "-jar") {
+                let path = URL(fileURLWithPath: command[jar+1], relativeTo: root).standardizedFileURL.path
+                let entry = String(path.dropFirst(root.path.count + 1))
+                javaEntry = entry
+                request.command?[jar+1] = entry
+                summary = "仅信任此目录下的 \(entry)。同一入口重新构建后仍可取得凭据，请仅信任自己控制的项目。"
+            } else {
+                request.command = [command[0]]
+                summary = "信任整个项目目录（含子目录）。新增或修改的脚本也能使用这些连接。"
+            }
         } else {
             for argument in command.dropFirst() where !argument.hasPrefix("-") {
                 let path = URL(fileURLWithPath: argument, relativeTo: root).standardizedFileURL.path
@@ -268,7 +307,7 @@ struct ProgramLaunch {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let input = LaunchIdentity(request: request, bindings: bindings, root: root.path, files: files, projectPolicy: policy)
-        return (Data(SHA256.hash(data: try encoder.encode(input))), summary)
+        return (Data(SHA256.hash(data: try encoder.encode(input))), summary, javaEntry)
     }
 
     func perform(_ request: ProgramRequest,
@@ -288,11 +327,21 @@ struct ProgramLaunch {
             let original: [ProgramSourceCheck] = request.sources.map {
                 $0.kind == .redis ? .projectRedis : (checks.next() ?? .invalid)
             }
-            throw DatabaseReadError(error.code, checks: original)
+            var issues = error.issues.makeIterator()
+            let mapped: [ProgramIssue?] = request.sources.map { $0.kind == .redis ? nil : (issues.next() ?? nil) }
+            throw DatabaseReadError(error.code, checks: original, issues: mapped)
         }
         guard let command = managed.command else { return ["decision": "allowed", "count": request.sources.count] }
         let request = managed
-        let (identity, summary) = try fingerprint(request, bindings, root)
+        let (identity, summary, entry) = try fingerprint(request, bindings, root)
+        let archive = entry.map { root.appending(path: $0) }
+        let build = try archive.map { try executableID($0.path) }
+        func validateSpringArchive() throws {
+            if let archive, request.sources.contains(where: { $0.springBoot != nil }) {
+                try SpringGuard.validate(archive: archive, root: root, command: command, sources: request.sources)
+            }
+        }
+        try validateSpringArchive()
         let sessionIdentity = request.sessionID.map {
             Data(SHA256.hash(data: identity + Data((Self.desktop.uuidString + $0.uuidString).utf8)))
         }
@@ -312,11 +361,11 @@ struct ProgramLaunch {
         if matched == nil {
             let concurrent = !Self.approvalGate.try()
             guard !concurrent || Self.approvalGate.lock(before: Date().addingTimeInterval(24)) else {
-                throw DatabaseReadError("launch_not_confirmed")
+                throw DatabaseReadError("launch_not_confirmed", issues: [.busy])
             }
             locked = true
             matched = try remembered()
-            guard !concurrent || matched != nil else { throw DatabaseReadError("launch_not_confirmed") }
+            guard !concurrent || matched != nil else { throw DatabaseReadError("launch_not_confirmed", issues: [.busy]) }
         }
         let mappings = zip(request.sources, bindings).enumerated().map { index, pair in
             let (source, binding) = pair
@@ -324,36 +373,53 @@ struct ProgramLaunch {
             switch binding {
             case .managed(let item):
                 let target = item.target
-                let origin = source.config ?? "Komo 登记 · 注入连接资料和密码"
-                let names = (item.parameters.keys.sorted() + [item.variable]).joined(separator: ", ")
+                let origin = source.config ?? (source.springBoot != nil ? "Spring Boot · 注入 JDBC 地址、账号和密码" : "Komo 登记 · 注入连接资料和密码")
+                let names = source.springBoot.map { "SPRING_APPLICATION_JSON · " + $0.key + ($0.primary == true ? "（主源）" : "") }
+                    ?? (item.parameters.keys.sorted() + [item.variable]).joined(separator: ", ")
                 return role + "\(item.alias) · \(target.kind.label) · \(target.address) · \(target.resource) · \(target.account)\n\(origin) → \(names)"
             }
         }
+        let port = entry == nil ? nil : command.first(where: { $0.hasPrefix("--server.port=") })
+            .flatMap { UInt16($0.dropFirst("--server.port=".count)) }
         let review = Review(command: command, directory: root.path, mappings: mappings,
-                            project: summary, sessionAvailable: sessionIdentity != nil)
+                            project: summary, sessionAvailable: sessionIdentity != nil,
+                            port: port, buildDigest: try archive.map(archiveDigest))
         let mode = matched == nil ? choose(review) : .once
-        guard let mode, mode != .session || sessionIdentity != nil else {
-            throw DatabaseReadError("launch_not_confirmed")
+        guard let mode, mode != .session || sessionIdentity != nil, mode != .busy, mode != .timeout else {
+            let reason: ProgramIssue = mode == .busy ? .busy : (mode == .timeout ? .timeout : .cancelled)
+            throw DatabaseReadError("launch_not_confirmed", issues: [reason])
         }
         func revalidate() throws {
-            guard try request.validate() == root, try fingerprint(request, bindings, root).digest == identity,
+            guard try request.validate() == root, try archive.map({ try executableID($0.path) }) == build,
+                  try fingerprint(request, bindings, root).digest == identity,
                   try resolve(request, root: root) == bindings,
                   try matched == nil || remembered() == matched else {
                 throw DatabaseReadError("target_changed")
             }
         }
         try revalidate()
+        if matched == nil { try validateSpringArchive() }
         var secrets = [String: String]()
+        let spring = request.sources.compactMap(\.springBoot)
+        var values = [String: [String: String]]()
         for case .managed(let binding) in bindings {
             guard let value = try? database.readCredential(binding.credential),
                   !value.isEmpty, !value.utf8.contains(0) else { throw DatabaseReadError("credential_unavailable") }
-            for (key, parameter) in binding.parameters { secrets[key] = parameter }
-            secrets[binding.variable] = value
+            if spring.isEmpty {
+                for (key, parameter) in binding.parameters { secrets[key] = parameter }
+                secrets[binding.variable] = value
+            } else {
+                guard SpringBinding.safeLiteral(value) else { throw DatabaseReadError("unsupported_credential_format") }
+                values[binding.variable] = binding.parameters.merging(["password": value]) { _, secret in secret }
+            }
+        }
+        if !spring.isEmpty {
+            secrets["SPRING_APPLICATION_JSON"] = try SpringBinding.environment(spring, values: values)
         }
         try revalidate()
         func trust(_ digest: Data) -> ProgramTrust {
             ProgramTrust(digest: digest, directory: root.path, directoryScope: summary != nil,
-                         sessionOnly: digest == sessionIdentity)
+                         sessionOnly: digest == sessionIdentity, javaEntry: entry, javaRuntime: entry == nil ? nil : command[0])
         }
         if mode != .once {
             let digest: Data
@@ -364,6 +430,10 @@ struct ProgramLaunch {
             do { try database.file.rememberProgram(detail, grants: grantIDs) }
             catch { throw DatabaseReadError("local_state_unavailable") }
             matched = digest
+            try revalidate()
+        }
+        if archive != nil {
+            try validateSpringArchive()
             try revalidate()
         }
         guard let pid = try? spawn(review, secrets), pid > 0 else { throw DatabaseReadError("launch_failed") }
@@ -406,6 +476,9 @@ enum ProgramConfirmation {
         let alert = NSAlert()
         let project = URL(fileURLWithPath: review.directory).lastPathComponent
         alert.messageText = review.project == nil ? "允许此程序使用所列连接？" : "信任项目目录「\(project)」？"
+        if review.project != nil, (review.command[0] as NSString).lastPathComponent == "java" {
+            alert.messageText = "信任 Java 项目「\(project)」的此入口？"
+        }
         alert.informativeText = (review.project.map { $0 + "\n" } ?? "") + "每次启动仍核验授权。程序和子进程可读取凭据，实际权限由数据库账号决定，只读用途须使用只读账号。24 秒内未确认将取消。"
         alert.addButton(withTitle: "取消").keyEquivalent = "\r"
         alert.addButton(withTitle: "确认并启动").keyEquivalent = ""
@@ -434,7 +507,8 @@ enum ProgramConfirmation {
         mode.toolTip = "会话指当前 MCP 进程与 Komo 桌面端均未重启。可在程序授权中重置。"
         if let scroll = alert.accessoryView {
             alert.accessoryView = nil
-            let label = review.project == nil ? "相同程序和参数" : "项目目录"
+            let label = review.project == nil ? "相同程序和参数" :
+                ((review.command[0] as NSString).lastPathComponent == "java" ? "项目内 JAR 入口" : "项目目录")
             let row = NSStackView(views: [NSTextField(labelWithString: label), mode])
             let stack = NSStackView(views: [scroll, row])
             stack.orientation = .vertical
@@ -449,13 +523,14 @@ enum ProgramConfirmation {
 
     // IPC work runs off the main thread. One request, one explicit local decision.
     static func ask(_ review: ProgramLaunch.Review) -> ProgramLaunch.Mode? {
-        guard !Thread.isMainThread, slot.wait(timeout: .now()) == .success else { return nil }
+        guard !Thread.isMainThread, slot.wait(timeout: .now()) == .success else { return .busy }
         let result = Mutex<ProgramLaunch.Mode?>(nil)
         let done = DispatchSemaphore(value: 0)
         let deadline = DispatchTime.now() + 24
         DispatchQueue.main.async {
             defer { slot.signal(); done.signal() }
-            guard !review.cancelled(), DispatchTime.now() < deadline, NSApp.modalWindow == nil else { return }
+            guard !review.cancelled(), DispatchTime.now() < deadline else { return }
+            guard NSApp.modalWindow == nil else { result.withLock { $0 = .busy }; return }
             let alert = makeAlert(review)
             let mode = addModes(to: alert, review: review)
             let timer = Timer(timeInterval: 0.25, repeats: true) { _ in
@@ -472,7 +547,7 @@ enum ProgramConfirmation {
                 result.withLock { $0 = choice }
             }
         }
-        guard done.wait(timeout: deadline) == .success else { return nil }
+        guard done.wait(timeout: deadline) == .success, DispatchTime.now() < deadline else { return .timeout }
         return result.withLock { $0 }
     }
 }

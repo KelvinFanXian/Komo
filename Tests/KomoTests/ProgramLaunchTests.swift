@@ -421,7 +421,8 @@ final class ProgramLaunchTests: XCTestCase {
         let result = try XCTUnwrap(reply?["result"] as? [String: Any])
         XCTAssertEqual(result["isError"] as? Bool, true)
         let payload = try XCTUnwrap(result["structuredContent"] as? [String: Any])
-        XCTAssertEqual(Set(payload.keys), ["decision", "sources", "nextAction", "grantReviewIndexes", "otherBlockingIndexes"])
+        XCTAssertEqual(Set(payload.keys), ["decision", "stage", "sources", "nextAction", "grantReviewIndexes", "otherBlockingIndexes"])
+        XCTAssertEqual(payload["stage"] as? String, "preflight")
         XCTAssertEqual(payload["grantReviewIndexes"] as? [Int], [0])
         XCTAssertEqual(payload["otherBlockingIndexes"] as? [Int], [1])
         XCTAssertTrue(try XCTUnwrap(payload["nextAction"] as? String).contains("保存授权"))
@@ -1017,5 +1018,225 @@ extension ProgramLaunchTests {
         XCTAssertEqual(grant.unlabelledConfirmationCount, 1)
         XCTAssertEqual(grant.trustedProjects.first?.name, "项目 A")
         XCTAssertGreaterThan(view.fittingSize.height, 65)
+    }
+}
+
+extension ProgramLaunchTests {
+    private var java: String { root.path + "/jdk/bin/java" }
+
+    private func springFixture() throws {
+        try FileManager.default.createDirectory(atPath: root.path + "/jdk/bin", withIntermediateDirectories: true)
+        try FileManager.default.copyItem(atPath: "/usr/bin/true", toPath: java)
+        try "fixture".write(to: root.appending(path: "jdk/release"), atomically: true, encoding: .utf8)
+        try buildJar("first.jar")
+        request = ProgramRequest(directory: root.path, sources: [
+            ProgramSource(kind: .postgresql, connection: "demo",
+                          springBoot: SpringBinding(binding: .dynamic, name: "master", primary: true)),
+            ProgramSource(kind: .postgresql, connection: "demo",
+                          springBoot: SpringBinding(binding: .dynamic, name: "second2"))
+        ])
+    }
+
+    private func buildJar(_ name: String, yaml: String = "spring:\n  application:\n    name: sample") throws {
+        try yaml.write(to: root.appending(path: "application.yaml"), atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: root.appending(path: "application.yaml")) }
+        let process = Process()
+        process.currentDirectoryURL = root
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        let lib = root.appending(path: "BOOT-INF/lib")
+        try FileManager.default.createDirectory(at: lib, withIntermediateDirectories: true)
+        try Data().write(to: lib.appending(path: "jackson-databind-fixture.jar"))
+        process.arguments = ["-q", name, "application.yaml", "BOOT-INF/lib/jackson-databind-fixture.jar"]
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+    }
+
+    func testSpringPreflightAndProjectTrustAcrossRebuilds() throws {
+        try springFixture()
+        let input = try ProgramRequest.decode(JSONEncoder().encode(request!), launch: false)
+        XCTAssertEqual(try runner.perform(input)["count"] as? Int, 2)
+        XCTAssertEqual(reads + approvals, 0)
+        func start(_ entry: String, _ profile: String = "test") throws {
+            request.command = [java, "-Dflowable.eventregistry.enabled=false", "-Dflowable.database-schema-update=false",
+                               "-jar", entry, "--spring.profiles.active=\(profile)", "--server.address=127.0.0.1", "--server.port=0"]
+            request.sessionID = UUID()
+            _ = try runner.perform(request) { review, env in
+                XCTAssertTrue(review.project?.contains("入口") == true)
+                XCTAssertTrue(review.mappings[0].contains("Spring Boot"))
+                XCTAssertEqual(Set(env.keys), ["SPRING_APPLICATION_JSON"])
+                let data = Data(try XCTUnwrap(env["SPRING_APPLICATION_JSON"]).utf8)
+                let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? NSDictionary)
+                let dynamic = try XCTUnwrap(object.value(forKeyPath: "spring.datasource.dynamic") as? NSDictionary)
+                XCTAssertEqual(dynamic["primary"] as? String, "master")
+                for key in ["master", "second2"] {
+                    let db = try XCTUnwrap(dynamic.value(forKeyPath: "datasource." + key) as? [String: String])
+                    XCTAssertEqual(db["url"], "jdbc:postgresql://localhost:5432/sample")
+                    XCTAssertEqual(db["username"], "reader")
+                    XCTAssertEqual(db["driver-class-name"], "org.postgresql.Driver")
+                    XCTAssertEqual(db["password"], self.registry.connections[0].credentialID?.uuidString)
+                }
+                return 42
+            }
+        }
+        try start("first.jar")
+        try buildJar("first.jar", yaml: "service: rebuilt")
+        try start(root.path + "/first.jar")
+        XCTAssertEqual(approvals, 1)
+        try buildJar("other.jar")
+        try start("other.jar")
+        try start("other.jar", "local")
+        XCTAssertEqual(approvals, 3)
+        registry = try file.load()
+        XCTAssertEqual(registry.grants[0].trustedProjects.count, 2)
+        let other = try XCTUnwrap(registry.grants[0].trustedProjects.first { $0.javaEntry == "other.jar" })
+        registry = try file.forgetProject(other, grantID: registry.grants[0].id)
+        try start("first.jar")
+        XCTAssertEqual(approvals, 3)
+        try start("other.jar")
+        XCTAssertEqual(approvals, 4)
+        registry.grants[0].pausedAt = .now
+        registry = try file.save(registry)
+        denied("paused")
+        XCTAssertEqual(reads, 12)
+    }
+
+    func testSpringRefusesOverridesAndOutsideJarsBeforePrompt() throws {
+        try springFixture()
+        try FileManager.default.createSymbolicLink(atPath: root.path + "/link.jar", withDestinationPath: "/usr/bin/true")
+        for args in [["-jar", "../other.jar"], ["-jar", "link.jar"], ["-jar", "@args.jar"],
+                     ["-jar", "absent.jar"], ["-jar", "first.jar", "--spring.config.location=other"],
+                     ["-jar", "first.jar", "--spring.datasource.username=other"],
+                     ["-jar", "first.jar", "--server.port=99999"], ["-javaagent:agent.jar", "-jar", "first.jar"],
+                     ["@options", "-jar", "first.jar"], ["-cp", "first.jar", "Other"]] {
+            request.command = [java] + args
+            denied("invalid_project_scope")
+        }
+        request.command = nil
+        let original = request.sources[1]
+        for binding in [SpringBinding(binding: .dynamic, name: "master"),
+                        SpringBinding(binding: .dynamic, name: "extra", primary: true),
+                        SpringBinding(binding: .dynamic, name: "Bad.Name"),
+                        SpringBinding(binding: .standard)] {
+            request.sources[1].springBoot = binding
+            denied("invalid_spring_binding")
+        }
+        request.sources = [original]
+        denied("invalid_spring_binding")
+        request.sources[0].springBoot?.primary = true
+        request.sources[0].envPrefix = "KOMO_LEFT"
+        denied("invalid_request")
+        XCTAssertEqual(approvals + reads, 0)
+    }
+
+    func testUndeclaredSourceAndChangedJarDoNotReleaseSecrets() throws {
+        try springFixture()
+        request.command = [java, "-jar", "first.jar"]
+        try buildJar("first.jar", yaml: "spring.datasource.dynamic.datasource.extra.url: ignored")
+        denied("undeclared_spring_source")
+        try buildJar("first.jar", yaml: "spring.datasource.hikari.jdbc-url: ignored")
+        denied("spring_config_unverified")
+        try buildJar("first.jar")
+        denied("target_changed", using: ProgramLaunch(database: runner.database, confirm: { _ in
+            try? self.buildJar("first.jar", yaml: "changed: true")
+            return true
+        }))
+        XCTAssertEqual(approvals + reads, 0)
+    }
+
+    func testSpringStandardJSONAndCredentialBoundary() throws {
+        try springFixture()
+        let binding = SpringBinding(binding: .standard)
+        let target = ConnectionTarget(kind: .postgresql, address: "[::1]:5450", resource: "db ?#", account: "reader")
+        XCTAssertEqual(try binding.properties(for: target)["url"], "jdbc:postgresql://[::1]:5450/db%20%3F%23")
+        request.sources = [ProgramSource(kind: .postgresql, connection: "demo", springBoot: binding)]
+        request.command = [java, "-jar", "first.jar"]
+        let sample = "引号\"美元$反斜线\\换行\n"
+        let launch = ProgramLaunch(database: DatabaseRead(file: file, credentialExists: { _ in true },
+                                                          readCredential: { _ in sample }), confirm: { _ in true })
+        _ = try launch.perform(request) { review, env in
+            let data = Data(try XCTUnwrap(env["SPRING_APPLICATION_JSON"]).utf8)
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? NSDictionary)
+            XCTAssertEqual(object.value(forKeyPath: "spring.datasource.password") as? String, sample)
+            XCTAssertFalse(review.mappings.joined().contains(sample))
+            return 1
+        }
+        XCTAssertFalse(SpringBinding.safeLiteral("${placeholder}"))
+    }
+}
+
+extension ProgramLaunchTests {
+    func testSpringArchiveStructureWhenRequested() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let directory = env["KOMO_SPRING_PROJECT"], let jar = env["KOMO_SPRING_JAR"],
+              let java = env["KOMO_SPRING_JAVA"] else { throw XCTSkip("No optional Spring archive selected") }
+        let root = URL(fileURLWithPath: directory, isDirectory: true)
+        let args = [java, "-jar", jar, "--spring.profiles.active=local"]
+        _ = try XCTUnwrap(ProjectScope.identity(command: args, root: root))
+        let source = ProgramSource(kind: .postgresql, springBoot: SpringBinding(binding: .dynamic, name: "master", primary: true))
+        try SpringGuard.validate(archive: root.appending(path: jar), root: root, command: args, sources: [source])
+    }
+
+    func testPreflightIssueFieldsStayRedacted() throws {
+        request.command = nil
+        request.sources[0].urlKey = "missing"
+        request.sources[1].config = "../other.json"
+        XCTAssertThrowsError(try runner.perform(request)) { error in
+            let response = (error as? DatabaseReadError)?.response
+            let checks = response?["sources"] as? [[String: Any]]
+            XCTAssertEqual(checks?[0]["reason"] as? String, "field_missing")
+            XCTAssertEqual(checks?[1]["reason"] as? String, "invalid_config_path")
+            XCTAssertEqual(checks?[1]["field"] as? String, "sources[1].config")
+            XCTAssertFalse(String(describing: response).contains("other.json"))
+        }
+    }
+
+    func testConfirmationFailureReasonAndNoRetry() throws {
+        let runs = ProgramRuns(directory: root.appending(path: "confirmation"))
+        for mode in [ProgramLaunch.Mode.busy, .timeout, nil] {
+            let reason = mode == .busy ? "busy" : (mode == .timeout ? "timeout" : "cancelled")
+            request.idempotencyKey = reason
+            let launch = ProgramLaunch(database: runner.database, choose: { _ in mode })
+            let result = try runs.run(request, launch: launch)
+            XCTAssertEqual(result["decision"] as? String, "launch_not_confirmed")
+            XCTAssertEqual(result["reason"] as? String, reason)
+            XCTAssertEqual(try runs.run(request, launch: runner)["replayed"] as? Bool, true)
+        }
+        XCTAssertEqual(approvals + reads, 0)
+    }
+}
+
+extension ProgramLaunchTests {
+    func testSpringDynamicMasterRequestAndPreflightErrors() throws {
+        let source = #"{"kind":"postgresql","connection":"demo","springBoot":{"binding":"dynamic","name":"master","primary":true}}"#
+        func decode(_ json: String) throws -> ProgramRequest {
+            try ProgramRequest.decode(Data("{\"directory\":\"\(root.path)\",\"sources\":[\(json)]}".utf8), launch: false)
+        }
+        let check = try decode(source)
+        XCTAssertEqual(try runner.perform(check)["count"] as? Int, 1)
+        XCTAssertThrowsError(try decode(source.replacingOccurrences(of: "\"primary\"", with: "\"url\"")))
+        request = check
+        request.sources[0].springBoot?.jdbcOptionsProfile = "unknown"
+        denied("invalid_spring_binding")
+        request = check
+        request.sources[0].connection = "absent"
+        request.sources.append(ProgramSource(kind: .postgresql, connection: "demo", purpose: "missing",
+                                            springBoot: SpringBinding(binding: .dynamic, name: "second")))
+        XCTAssertThrowsError(try runner.perform(request)) { error in
+            XCTAssertEqual((error as? DatabaseReadError)?.checks, [.missing, .grant])
+        }
+        XCTAssertEqual(approvals + reads, 0)
+    }
+
+    func testSpringGuardRejectsUnverifiableConfiguration() throws {
+        let master = SpringBinding(binding: .dynamic, name: "master", primary: true)
+        for yaml in ["spring.config.import: other", "spring.datasource.dynamic.datasource.extra.url: ignored",
+                     "spring.datasource.dynamic.datasource.master.hikari.jdbc-url: ignored",
+                     "spring.datasource.dynamic.datasource: {master: {}}", "spring.datasource.url: other",
+                     "spring.profiles.include: other", "spring.datasource.dynamic.datasource.other: {}"] {
+            XCTAssertThrowsError(try SpringGuard.inspect(yaml, yaml: true, profileSelected: true, bindings: [master]))
+        }
+        try SpringGuard.inspect("spring:\n  datasource:\n    dynamic:\n      datasource:\n        master:\n          url: old",
+                                yaml: true, profileSelected: true, bindings: [master])
     }
 }

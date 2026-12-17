@@ -168,7 +168,7 @@ private struct AuthorizationGuide: View {
         ("许可", "授权产生的记录。读、写、DDL 和程序运行互不替代。"),
         ("口令", "用于匹配许可的用途标识，与数据库密码分开。"),
         ("预检", "只检查目标、许可和凭据登记，不取密码、不试连，也不启动程序。"),
-        ("启动确认", "项目目录默认仅首次确认。含子目录及新增、修改的脚本，每次仍验权。")
+        ("启动确认", "项目目录默认仅首次确认。含子目录及新增、修改的脚本或 JAR，每次仍验权。")
     ]
 
     var body: some View {
@@ -323,7 +323,7 @@ struct ConnectionPermitView: View {
             }
             Button("保留信任", role: .cancel) {}
         } message: { item in
-            Text("\(item.project.directory)\n\n清除此条授权下该目录的已知启动确认，包括同一次确认关联的其他数据源。下次启动需重新确认。保留连接许可、其他项目和运行中的进程。")
+            Text("\(item.project.directory)\n\(item.project.javaEntry ?? "")\n清除此范围的已知启动确认，包括同一次确认关联的其他数据源。下次启动需重新确认。保留连接许可、其他项目和运行中的进程。")
         }
         .alert("收回权限？", isPresented: Binding(
             get: { pendingRevoke != nil },
@@ -1380,7 +1380,7 @@ private struct ConnectionGrantEditor: View {
                     Label("\(operation.authorizationTitle) · \(connection.alias)", systemImage: "play.rectangle")
                 } footer: {
                     VStack(alignment: .leading, spacing: 5) {
-                        Label("复用已登记的连接。项目目录仅首次确认，含子目录及新增、修改的脚本，每次启动仍验权。", systemImage: "hand.raised")
+                        Label("复用已登记的连接。项目目录仅首次确认，含子目录及新增、修改的脚本或 JAR，每次启动仍验权。", systemImage: "hand.raised")
                         Label("程序使用账号的实际权限。直接授权不限制程序。只允许读取时，请使用只读账号。", systemImage: "key")
                     }
                     .font(.callout)

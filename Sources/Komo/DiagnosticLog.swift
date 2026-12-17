@@ -102,6 +102,8 @@ struct DiagnosticEntry: Codable, Identifiable, Sendable {
         "invalid_query", "unsupported_database", "credential_unavailable", "connection_failed",
         "database_connection_failed", "database_query_failed", "postgres_driver_unavailable",
         "session_mismatch", "target_changed", "command_mismatch", "row_count_mismatch",
+        "invalid_spring_binding", "unsupported_credential_format", "undeclared_spring_source",
+        "spring_config_unverified", "port_in_use", "port_check_failed",
         "idempotency_conflict", "invalid_project_scope", "execution_unknown", "execution_not_found", "launch_cancelled",
         "commit_failed", "commit_unknown", "launch_failed", "launch_not_confirmed",
         "invalid_target_config", "target_not_found", "ambiguous_target", "query_failed", "other_error", "invalid_parameters",

@@ -2,6 +2,12 @@
 
 维护人：范显
 
+## 0.5.10 Java 项目与 Spring Boot 数据源
+
+- Java 服务按项目内 JAR 入口确认。同一入口重编译复用确认，换入口、运行时或启动参数重新确认。授权详情可按入口撤销。
+- [Spring Boot 绑定](AGENT_SETUP.md#java-与-spring-boot)复用已登记的 PostgreSQL，支持标准单源、动态主源和多源。Redis 仍由项目自管。
+- 预检补充脱敏字段与原因。启动结果区分确认取消、超时与占用，显式端口可查监听证据。
+
 ## 0.5.9 Redis 由项目自管
 
 - 程序授权只管理 PostgreSQL、SQL Server 和 MySQL。Redis 卡片保留直接授权和试连，旧程序授权仅在历史中展示。开发服务照常显示 Redis。

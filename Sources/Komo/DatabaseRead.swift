@@ -1,12 +1,30 @@
 import Darwin
 import Foundation
 
+enum ProgramIssue: String, Codable {
+    case configPath = "invalid_config_path", configSyntax = "unsupported_config_format"
+    case missingField = "field_missing", dynamicField = "dynamic_value", jdbc = "unsupported_jdbc_url"
+    case cancelled, busy, timeout
+
+    var field: String {
+        switch self {
+        case .configPath, .configSyntax: "config"
+        case .jdbc: "urlKey"
+        case .missingField, .dynamicField: "target"
+        default: "confirmation"
+        }
+    }
+}
+
 struct DatabaseReadError: Error {
     let code: String
 
     let checks: [ProgramSourceCheck]
 
-    init(_ code: String, checks: [ProgramSourceCheck] = []) {
+    let issues: [ProgramIssue?]
+
+    init(_ code: String, checks: [ProgramSourceCheck] = [], issues: [ProgramIssue?] = []) {
+        self.issues = issues
         self.code = code
         self.checks = checks
     }
@@ -14,10 +32,22 @@ struct DatabaseReadError: Error {
     var response: [String: Any] {
         var result: [String: Any] = ["decision": code]
         if !checks.isEmpty {
+            result["stage"] = "preflight"
             result.merge(ProgramSourceCheck.preflightGuidance(checks)) { current, _ in current }
             result["sources"] = checks.enumerated().map { index, check -> [String: Any] in
-                ["sourceIndex": index, "status": check.rawValue, "nextAction": check.nextAction]
+                var source: [String: Any] = ["sourceIndex": index, "status": check.rawValue, "nextAction": check.nextAction]
+                if check.blocksLaunch {
+                    let issue = issues.indices.contains(index) ? issues[index] : nil
+                    source["reason"] = issue?.rawValue ?? check.rawValue
+                    source["field"] = "sources[\(index)]." + (issue?.field ?? (check == .grant ? "purpose" : "connection"))
+                }
+                return source
             }
+        }
+        if code == "invalid_spring_binding" {
+            result["stage"] = "binding"
+            result["field"] = "sources[].springBoot"
+            result["nextAction"] = "使用 PostgreSQL 登记连接。标准源限一个，动态源用唯一小写字母数字名称且仅一个主源，不混用配置模式或自定义参数方案。"
         }
         return result
     }

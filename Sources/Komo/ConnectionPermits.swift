@@ -567,7 +567,7 @@ struct PermitFile {
         try locked {
             var current = try load()
             guard let grant = current.grants.first(where: { $0.id == grantID && $0.operation == .program }),
-                  let latest = grant.trustedProjects.first(where: { $0.directory == project.directory }),
+                  let latest = grant.trustedProjects.first(where: { $0.id == project.id }),
                   latest.digests == project.digests else { throw PermitStorageError.staleEdit }
             for index in current.grants.indices {
                 current.grants[index].confirmedPrograms?.removeAll { latest.digests.contains($0) }

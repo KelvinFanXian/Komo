@@ -13,31 +13,42 @@ struct ProgramSource: Codable {
     var connection: String?
     var purpose: String?
     var envPrefix: String?
+    var springBoot: SpringBinding?
 
-    var passwordVariable: String? { envPrefix.map { $0 + "_PASSWORD" } ?? passwordEnv }
+    var registered: Bool { envPrefix != nil || springBoot != nil }
+    var passwordVariable: String? { springBoot?.key ?? envPrefix.map { $0 + "_PASSWORD" } ?? passwordEnv }
 
-    // A registered source has no file target. Never infer this mode from a missing or broken file.
     var isValidRegistrationRequest: Bool {
-        guard let envPrefix, envPrefix.wholeMatch(of: /KOMO_[A-Z][A-Z0-9_]{0,47}/) != nil,
-              let connection, !connection.isEmpty,
+        if let springBoot {
+            guard envPrefix == nil, kind == .postgresql, springBoot.valid else { return false }
+        } else {
+            guard let envPrefix, envPrefix.wholeMatch(of: /KOMO_[A-Z][A-Z0-9_]{0,47}/) != nil else { return false }
+        }
+        guard let connection, !connection.isEmpty,
               connection.rangeOfCharacter(from: .controlCharacters) == nil else { return false }
         return [config, accountKey, passwordEnv, urlKey, hostKey, portKey, resourceKey].allSatisfy { $0 == nil }
     }
 
     func target(in root: URL) throws -> ConnectionTarget {
-        let invalid = DatabaseReadError("invalid_target_config")
-        guard kind != .redis, let config, envPrefix == nil else { throw invalid }
+        let invalid = DatabaseReadError("invalid_target_config", issues: [.configPath])
+        guard kind != .redis, let config, !registered else { throw invalid }
         let file = root.appending(path: config).standardizedFileURL.resolvingSymlinksInPath()
         guard !config.isEmpty, !config.hasPrefix("/"), !config.utf8.contains(0),
               file.path.hasPrefix(root.path + "/"),
               let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
               info.isRegularFile == true, let size = info.fileSize, size <= 1_048_576,
               let text = try? String(contentsOf: file, encoding: .utf8) else { throw invalid }
-        let fields = try TargetFields(text, file: file)
+        guard let fields = try? TargetFields(text, file: file) else {
+            throw DatabaseReadError("invalid_target_config", issues: [.configSyntax])
+        }
         func field(_ name: String) throws -> String {
             guard !["password", "passwd", "pwd", "secret", "token"].contains(where: name.lowercased().hasSuffix),
-                  let value = fields.value(name), !value.isEmpty,
-                  !value.contains("$"), value.rangeOfCharacter(from: .controlCharacters) == nil else { throw invalid }
+                  let value = fields.value(name), !value.isEmpty else {
+                throw DatabaseReadError("invalid_target_config", issues: [.missingField])
+            }
+            guard !value.contains("$"), value.rangeOfCharacter(from: .controlCharacters) == nil else {
+                throw DatabaseReadError("invalid_target_config", issues: [.dynamicField])
+            }
             return value
         }
         guard let accountKey, passwordEnv != nil else { throw invalid }
@@ -45,6 +56,7 @@ struct ProgramSource: Codable {
         let address: String
         let resource: String
         if let urlKey {
+            let invalid = DatabaseReadError("invalid_target_config", issues: [.jdbc])
             guard hostKey == nil, portKey == nil, resourceKey == nil else { throw invalid }
             var url = try field(urlKey)
             if url.hasPrefix("jdbc:") { url.removeFirst(5) }

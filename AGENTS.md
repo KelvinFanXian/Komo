@@ -26,6 +26,7 @@
 ## 数据库许可协作
 
 - 数据库任务先选执行方式。普通查询、聚合和单次操作使用 Komo 数据库 MCP。跨库全量对账、批量迁移等更适合脚本时，首次查写前先查工作区 AGENTS.md、README 和固定入口，核实实际环境、读写范围、全部生效数据源、变量注入和结果核对方式，说明选择理由。没有适用固定脚本项目时保守使用现有 MCP，能力不足就停止、说明缺口并提示升级 Komo。禁止临时写脚本、擅自改造项目或按口令选路径。
+- Java 项目使用可信根目录、实际 JDK 和项目内固定 JAR 入口。Komo 0.5.10 起，确认标准 Spring Boot 项目支持时，用 kind=postgresql、connection、springBoot 预检全部关系型源。标准单源 binding=standard。动态源 binding=dynamic，name 用实际小写字母数字名称，恰好一个 primary=true。不传 envPrefix、文件、凭据或 Redis。核对 profile、外部配置、连接池覆盖、写入及任务开关，不确定就停止。仅用户要求启动时用 program_run。复用同一入口，重新构建无需逐次授权。收到 PID 后查 program_status 并独立验证就绪。
 - 固定脚本项目先用 program_check 预检全部关系型数据源，不传 command。Komo 0.5.5 起，已明确目标且项目支持登记模式时，优先用 kind、connection 和 envPrefix（如 KOMO_SOURCE，程序须读取 _HOST、_PORT、_DATABASE、_USER、_PASSWORD 五项）复用登记，不索取或重复填写连接资料。配置模式仍核对完整目标。项目未适配应指出具体缺口，不能当成缺许可。按 sourceIndex（从 0 开始）一次说明全部阻塞项。仅对 no_valid_grant 说明程序、原因、已知代号或源角色、读写范围和账号实际权限风险，请用户在 Komo 核对程序授权口令及期限，确实缺少才创建「程序授权」。其他问题按原因停止。用户确认处理后按原请求复检，全部通过且用户要求启动才用 program_run，程序首次启动由用户确认，以后每次由 Komo 核验许可并核对本次结果。禁止拒绝后切换通道、模式或口令。
 - SQL Server 只读查询使用现有 `database_read`，按登记类型路由。仅按用户要求读取已获许可的范围，参数通过 parameters 绑定，检查 truncated 并按稳定唯一键续页。各页独立读取，失败或取消时停止。禁止 SQL Server 写入、DDL、存储过程或绕过桌面端直连。
 

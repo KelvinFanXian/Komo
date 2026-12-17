@@ -69,6 +69,7 @@ def test_upgrade(root):
             for phrase in ("sourceIndex", "全部阻塞项", "no_valid_grant", "创建「程序授权」", "原请求复检"):
                 assert phrase in descriptions["program_check"], phrase
             assert "结果" in descriptions["program_run"]
+            assert "java -jar" in descriptions["program_run"]
             assert "整个目录" in descriptions["program_run"]
             assert "idempotencyKey" in descriptions["program_run"]
             assert "program_check" in descriptions["program_run"]
@@ -76,6 +77,8 @@ def test_upgrade(root):
                 if tool["name"] in ("program_check", "program_run"):
                     source = tool["inputSchema"]["properties"]["sources"]["items"]
                     assert set(source["properties"]["kind"]["enum"]) == {"postgresql", "sqlServer", "mysql"}
+                    assert "springBoot" in tool["description"]
+                    assert "dynamic" in source["properties"]["springBoot"]["properties"]["binding"]["enum"]
                     assert "Redis 由项目自管" in tool["description"]
                     assert "envPrefix" in source["properties"] and "config" not in source["required"]
                     assert "不要求重填" in tool["description"]

@@ -97,7 +97,8 @@ struct PermitServiceClient {
             guard checks.count == codes.count, checks.first(where: \.blocksLaunch)?.rawValue == code else {
                 throw IPC.unavailable
             }
-            throw DatabaseReadError(code, checks: checks)
+            let issues = (reply["sourceIssues"] as? [String] ?? []).map { ProgramIssue(rawValue: $0) }
+            throw DatabaseReadError(code, checks: checks, issues: issues)
         }
         guard code == "allowed" else { throw DatabaseReadError(code) }
         if reply["launchLocally"] as? Bool == true {
@@ -126,7 +127,19 @@ struct PermitServiceClient {
         }
         if let pid = raw["pid"] as? Int, pid > 0 { value["pid"] = pid }
         if let code = raw["exitCode"] as? Int { value["exitCode"] = code }
+        if let listener = raw["listener"] as? String, ["listening", "unconfirmed"].contains(listener) {
+            value["listener"] = listener
+            value["nextAction"] = listener == "listening" ? "已监听，仍须核对应用健康和实际业务环境。" : "进程已启动，服务尚未确认就绪。不要重复启动。"
+        }
         if raw["replayed"] as? Bool == true { value["replayed"] = true }
+        if let reason = raw["reason"] as? String, ProgramIssue(rawValue: reason) != nil { value["reason"] = reason }
+        if result == "launch_not_confirmed" {
+            value["stage"] = "confirmation"
+            value["nextAction"] = "未启动。确认用户意愿后才可再次发起，不自动重试。"
+        } else if ["spring_config_unverified", "undeclared_spring_source", "invalid_spring_binding", "invalid_project_scope"].contains(result) {
+            value["stage"] = "validation"
+            value["nextAction"] = "核对 JDK、项目内 JAR、profile、配置覆盖与全部关系型源。无法静态核实时须由项目适配，禁止改换通道。"
+        }
         return value
     }
 
@@ -262,7 +275,8 @@ final class PermitService {
                         if error.checks.isEmpty {
                             reply = ["decision": error.code]
                         } else {
-                            reply = ["decision": error.code, "sourceDecisions": error.checks.map(\.rawValue)]
+                            reply = ["decision": error.code, "sourceDecisions": error.checks.map(\.rawValue),
+                                     "sourceIssues": error.issues.map { $0?.rawValue ?? "" }]
                         }
                     } catch {
                         reply = ["decision": "query_failed"]

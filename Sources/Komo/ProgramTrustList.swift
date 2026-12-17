@@ -54,6 +54,12 @@ struct ProgramTrustList: View {
                 .buttonStyle(.plain).help("复制完整项目目录").accessibilityLabel("复制完整项目目录")
             }
             .foregroundStyle(.secondary)
+            if let entry = project.javaEntry {
+                Text("JAR  \(entry)").font(.caption.monospaced()).textSelection(.enabled)
+                ForEach(Set(project.confirmations.compactMap(\.javaRuntime)).sorted(), id: \.self) { runtime in
+                    Text("Java  \(runtime)").font(.caption.monospaced()).textSelection(.enabled)
+                }
+            }
             HStack(spacing: 16) {
                 Text("首次确认  " + (project.firstConfirmed?.formatted(date: .abbreviated, time: .shortened) ?? "旧版未记录"))
                 Text("最近使用  " + (project.lastUsed?.formatted(date: .abbreviated, time: .shortened) ?? "暂无启动记录"))

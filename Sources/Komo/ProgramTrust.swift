@@ -8,13 +8,16 @@ struct ProgramTrust: Codable, Sendable {
     let sessionOnly: Bool
     var firstConfirmed: Date?
     var lastUsed: Date?
+    var javaEntry: String?
+    var javaRuntime: String?
 }
 
 struct TrustedProject: Identifiable {
     let directory: String
     let confirmations: [ProgramTrust]
 
-    var id: String { directory }
+    var javaEntry: String? { confirmations.first?.javaEntry }
+    var id: String { directory + "\0" + (javaEntry ?? "") }
     var name: String { URL(fileURLWithPath: directory).lastPathComponent }
     var digests: Set<Data> { Set(confirmations.map(\.digest)) }
     var firstConfirmed: Date? {
@@ -23,6 +26,7 @@ struct TrustedProject: Identifiable {
     }
     var lastUsed: Date? { confirmations.compactMap(\.lastUsed).max() }
     var scope: String {
+        if javaEntry != nil { return "Java 入口" }
         let scopes = Set(confirmations.map(\.directoryScope))
         return scopes.count > 1 ? "项目目录及固定命令" : (scopes.contains(true) ? "项目目录" : "固定命令")
     }
@@ -36,9 +40,9 @@ extension PermitGrant {
     var trustedProjects: [TrustedProject] {
         let entries = Set(confirmedPrograms ?? [])
         let known = (programDetails ?? []).filter { entries.contains($0.digest) }
-        return Dictionary(grouping: known, by: \.directory)
-            .map { TrustedProject(directory: $0.key, confirmations: $0.value) }
-            .sorted { $0.directory.localizedStandardCompare($1.directory) == .orderedAscending }
+        return Dictionary(grouping: known) { $0.directory + "\0" + ($0.javaEntry ?? "") }
+            .map { TrustedProject(directory: $0.value[0].directory, confirmations: $0.value) }
+            .sorted { $0.id.localizedStandardCompare($1.id) == .orderedAscending }
     }
 
     var unlabelledConfirmationCount: Int {

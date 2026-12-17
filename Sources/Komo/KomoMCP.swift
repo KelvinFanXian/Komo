@@ -6,7 +6,7 @@ import Synchronization
 enum KomoMCP {
     // Clients may show only the selected tool description, without initialize.instructions.
     private static let route = "跨库全量对账、批量迁移等更适合脚本时，首次查写前先找工作区已有的固定脚本项目。适用就先用 program_check 预检全部关系型数据源。无适用项目才保守使用数据库 MCP，能力不足时停止并提示升级 Komo。禁止临时写脚本、按口令选路径或在拒绝后切换通道。"
-    private static let registeredSource = "程序授权用 kind + connection + envPrefix 复用已登记的连接，不要求重填连接资料。先核实代号、类型及程序接收的变量。仅支持旧配置的项目不自动切换，若需重复录入应说明适配缺口。"
+    private static let registeredSource = "程序授权用 kind + connection + envPrefix 复用已登记的连接，不要求重填连接资料。PostgreSQL 的 Spring Boot 项目用 springBoot 对象，动态主源用 binding=dynamic、name=master、primary=true，标准单源用 binding=standard。不传 envPrefix 或 YAML。先核对 profile、全部生效源及旧配置覆盖。先核实代号、类型及程序接收的变量。仅支持旧配置的项目不自动切换，若需重复录入应说明适配缺口。"
     private static let preflight = "按 sources[].sourceIndex（从 0 开始）一次说明全部阻塞项。仅对 no_valid_grant 主动说明程序、原因、源角色、读写范围和账号权限风险，请用户在 Komo 核对口令及期限，缺少时创建「程序授权」。已有程序授权先核对，不重复授权。其他问题按原因停止。用户确认处理后按原请求复检。"
     private static let tool = "database_read"
     private static let probeTool = "database_probe"
@@ -92,7 +92,7 @@ enum KomoMCP {
 
     private static let sessionID = UUID()
     private static let redisGuide = "程序中的所有 Redis 由项目自管，sources 和 access 不列 Redis，Komo 不核验、不注入 Redis 变量。仅用 Redis 时无需调用程序工具，按用户要求由项目自行启动。旧请求返回 launchLocally=true 表示 Komo 未启动进程。此规则不改变 Agent 直接访问 Redis 的许可要求。"
-    private static let batchGuide = "统一使用可信项目根目录作为 directory，脚本用目录内路径，无需逐文件确认。Python、Node 和 Ruby 脚本默认信任整个目录，含子目录和新增、修改的脚本。固定运行时、数据源及 access，批次号和摘要用 --batch、--sha256。独立运行指定唯一非敏感 idempotencyKey。回执不明先用 program_status 按键或 executionId 查询，再核对业务结果，禁止换键重跑。"
+    private static let batchGuide = "统一使用可信项目根目录作为 directory，脚本用目录内路径，无需逐文件确认。Python、Node、Ruby 脚本默认信任整个目录。Java 使用 java -jar。Java 按项目内 JAR 相对入口、运行时及审核参数分别确认，原入口重新构建复用确认，不接受配置覆盖。固定运行时、数据源及 access，批次号和摘要用 --batch、--sha256。独立运行指定唯一非敏感 idempotencyKey。回执不明先用 program_status 按键或 executionId 查询，再核对业务结果，禁止换键重跑。"
 
     private static func querySchema(_ name: String, _ description: String) -> [String: Any] {
         var props: [String: Any] = [:]
@@ -116,7 +116,14 @@ enum KomoMCP {
             "type": "object", "additionalProperties": false,
             "properties": [
                 "kind": ["type": "string", "enum": ConnectionKind.allCases.filter { $0.operations.contains(.program) }.map(\.rawValue)],
-                "envPrefix": field("登记模式专用，例如 KOMO_SOURCE。启动时注入此前缀加 _HOST、_PORT、_DATABASE、_USER、_PASSWORD。仅与 kind、connection、可选 purpose 同用，不传配置路径或值。"),
+                "springBoot": [
+                    "type": "object", "additionalProperties": false, "required": ["binding"],
+                    "description": "仅 PostgreSQL 登记连接。standard 单源，或 dynamic 各源小写字母数字且唯一，仅一个 primary=true。不传自定义 JDBC 参数。",
+                    "properties": ["binding": ["type": "string", "enum": ["standard", "dynamic"]] as [String: Any],
+                                   "name": ["type": "string", "pattern": "^[a-z][a-z0-9]{0,47}$"],
+                                   "primary": ["type": "boolean"]]
+                ] as [String: Any],
+                "envPrefix": field("普通登记模式使用 KOMO_SOURCE 等，注入 _HOST、_PORT、_DATABASE、_USER、_PASSWORD。仅与 kind、connection、可选 purpose 同用，不传配置路径或值。"),
                 "config": field("配置模式专用。工作目录内相对路径，支持静态 JSON、.env、properties 或简单 YAML"),
                 "accountKey": field("账号字段名，嵌套键用点分隔。配置模式必填"),
                 "passwordEnv": field("登记模式省略。配置模式受管数据源必须提供以 PASSWORD、PASS、PWD 或 SECRET 结尾的密码环境变量名"),
@@ -129,8 +136,9 @@ enum KomoMCP {
             ] as [String: Any],
             "required": ["kind"],
             "oneOf": [
-                ["required": ["config"], "not": ["required": ["envPrefix"]]],
-                ["required": ["connection", "envPrefix"], "not": ["required": ["config"]]]
+                ["required": ["config"]],
+                ["required": ["connection", "envPrefix"]],
+                ["required": ["connection", "springBoot"]]
             ] as [[String: Any]]
         ]
         var properties: [String: Any] = [
@@ -267,7 +275,7 @@ enum KomoMCP {
         case "tools/list":
             result = ["tools": [schema, probeSchema, mutationSchema(write: true), mutationSchema(write: false),
                                 programSchema(launch: false), programSchema(launch: true),
-                                querySchema("program_status", "用 executionId 或 idempotencyKey 二选一查询。进程成功不代表数据已提交。"),
+                                querySchema("program_status", "用 executionId 或 idempotencyKey 二选一查询。Java 的 listener 仅代表端口监听证据，另核实应用健康。进程成功不代表数据已提交。"),
                                 querySchema("program_history", "最近的执行记录，默认 20 条。只返回状态元数据。"),
                                 querySchema("program_cancel", "仅按用户要求取消指定执行，运行中请求终止直接子进程。不会回滚已提交数据。")]]
         case "tools/call":

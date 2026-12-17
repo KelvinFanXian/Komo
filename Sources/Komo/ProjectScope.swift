@@ -10,15 +10,51 @@ enum ProjectScope {
         guard command.count >= 2 else { return nil }
         let root = root.standardizedFileURL.resolvingSymlinksInPath()
         let runtime = URL(fileURLWithPath: command[0]).lastPathComponent
+        var index = 1
+        var profile = ""
         let extensions: Set<String>
         switch runtime {
+        case "java":
+            // Only a direct JAR with a small, non-executable option set earns directory trust.
+            // Other JVM invocations retain exact-command confirmation.
+            guard let jar = command.firstIndex(of: "-jar"), jar + 1 < command.count else { return nil }
+            for flag in command[1..<jar] {
+                if flag.wholeMatch(of: /-Dspring\.profiles\.active=[A-Za-z0-9_-]+/) != nil {
+                    guard profile.isEmpty else { return nil }
+                    profile = flag
+                } else if flag.wholeMatch(of: /-X(m[sx]|ss)[1-9][0-9]*[kKmMgG]/) == nil,
+                          !["-Dfile.encoding=UTF-8", "-Dflowable.eventregistry.enabled=false",
+                            "-Dflowable.database-schema-update=false"].contains(flag) { return nil }
+            }
+            index = jar + 1
+            guard !command[index].hasPrefix("@") else { throw DatabaseReadError("invalid_project_scope") }
+            extensions = ["jar"]
+            var options = Set<String>()
+            for arg in command.dropFirst(index + 1) {
+                guard let key = arg.split(separator: "=").first, options.insert(String(key)).inserted else { return nil }
+                if ["--server.address=127.0.0.1", "--server.address=::1",
+                    "--flowable.eventregistry.enabled=false", "--flowable.database-schema-update=false"].contains(arg) {
+                    continue
+                }
+                if arg.hasPrefix("--logging.file.path=") {
+                    let path = String(arg.dropFirst("--logging.file.path=".count))
+                    _ = try contained(path, in: root)
+                    continue
+                }
+                if arg.wholeMatch(of: /--spring\.profiles\.active=[A-Za-z0-9_-]+/) != nil {
+                    guard profile.isEmpty else { return nil }
+                    profile = arg
+                } else if arg.hasPrefix("--server.port="),
+                          let value = UInt16(arg.dropFirst("--server.port=".count)) {
+                    guard arg == "--server.port=\(value)" else { return nil }
+                } else { return nil }
+            }
         case "node", "nodejs": extensions = ["js", "mjs", "cjs", "ts"]
         case "ruby": extensions = ["rb"]
         default:
             guard runtime.wholeMatch(of: /python(3(\.[0-9]+)?)?/) != nil else { return nil }
             extensions = ["py"]
         }
-        var index = 1
         if extensions == ["py"] {
             while index < command.count, ["-u", "-B", "-I", "-s", "-E"].contains(command[index]) { index += 1 }
         }
@@ -33,7 +69,9 @@ enum ProjectScope {
               lstat(root.path, &directory) == 0, directory.st_mode & S_IFMT == S_IFDIR,
               lstat(script.path, &file) == 0, file.st_mode & S_IFMT == S_IFREG else { throw invalid }
         try validateArguments(Array(command.dropFirst(index + 1)), root: root)
-        return command[1..<index].joined(separator: ",") + ":directory-v1:\(directory.st_dev):\(directory.st_ino):\(directory.st_birthtimespec.tv_sec):\(directory.st_birthtimespec.tv_nsec)"
+        let options = command[1..<index].joined(separator: ",")
+        let policy = runtime == "java" ? "java-entry-v1" : options
+        return policy + ":directory-v1:\(directory.st_dev):\(directory.st_ino):\(directory.st_birthtimespec.tv_sec):\(directory.st_birthtimespec.tv_nsec)"
     }
 
     private static func contained(_ path: String, in root: URL) throws -> URL {

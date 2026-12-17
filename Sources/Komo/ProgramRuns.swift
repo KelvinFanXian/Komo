@@ -44,11 +44,14 @@ final class ProgramRuns: @unchecked Sendable {
         var pid: Int32?
         var exitCode: Int32?
         var decision = "allowed"
+        var issue: ProgramIssue?
+        var buildDigest: Data?
         var updated = Date()
 
         var output: [String: Any] {
             var result: [String: Any] = ["executionId": id.uuidString, "status": state.rawValue,
                 "createdAt": created.ISO8601Format(), "updatedAt": updated.ISO8601Format(), "result": decision]
+            if let issue { result["reason"] = issue.rawValue }
             if let pid { result["pid"] = pid }
             if let exitCode { result["exitCode"] = exitCode }
             return result
@@ -60,6 +63,7 @@ final class ProgramRuns: @unchecked Sendable {
     private var loaded = false
     private var records = [Record]()
     private var processes = [UUID: Process]()
+    private var ports = [UUID: UInt16]()
     private let unavailable = DatabaseReadError("local_state_unavailable")
 
     init(directory: URL) { self.directory = directory }
@@ -132,7 +136,16 @@ final class ProgramRuns: @unchecked Sendable {
                 record = records.first { $0.id == id }
             }
             guard let record else { throw DatabaseReadError("execution_not_found") }
-            return record.output.merging(["decision": "allowed"]) { _, new in new }
+            var output = record.output
+            if let port = ports[record.id], let child = processes[record.id], child.isRunning {
+                let pid = child.processIdentifier
+                let evidence = CommandOutput.read("/usr/sbin/lsof", ["-nP", "-a", "-p", String(pid),
+                    "-iTCP:\(port)", "-sTCP:LISTEN", "-Fp"])
+                let listening = evidence?.split(separator: "\n").contains("p\(pid)") == true
+                output["listener"] = listening && child.isRunning ? "listening" : "unconfirmed"
+            }
+            output["decision"] = "allowed"
+            return output
         }
     }
 
@@ -187,7 +200,12 @@ final class ProgramRuns: @unchecked Sendable {
                     }
                     try child.run()
                     self.processes[id] = child
-                    self.change(id) { $0.pid = child.processIdentifier; $0.state = .running }
+                    if let port = review.port, port > 0 { self.ports[id] = port }
+                    self.change(id) {
+                        $0.pid = child.processIdentifier
+                        $0.state = .running
+                        $0.buildDigest = review.buildDigest
+                    }
                     return child.processIdentifier
                 }
             }
@@ -197,6 +215,7 @@ final class ProgramRuns: @unchecked Sendable {
                     if $0.state == .cancelled { return }
                     $0.state = .failed
                     $0.decision = (error as? DatabaseReadError)?.code ?? "launch_failed"
+                    $0.issue = (error as? DatabaseReadError)?.issues.first ?? nil
                 }
             }
         }
@@ -216,6 +235,7 @@ final class ProgramRuns: @unchecked Sendable {
 
     private func finished(_ id: UUID, code: Int32, exited: Bool) {
         lock.withLock {
+            ports[id] = nil
             processes[id] = nil
             change(id) {
                 $0.exitCode = code
