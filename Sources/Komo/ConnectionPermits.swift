@@ -614,7 +614,24 @@ struct PermitFile {
         return try body()
     }
 
-    private func persist(_ plaintext: Data, key: SymmetricKey) throws {
+    // Keep launch recipes outside the permit registry and execution journal.
+    private var favoriteFile: URL { directory.appending(path: "favorites.sealed") }
+
+    func favorites() throws -> [ServiceFavorite] {
+        guard try validate(directory, type: S_IFDIR, mode: 0o700),
+              try validate(favoriteFile, type: S_IFREG, mode: 0o600) else { return [] }
+        let data = try open(Data(contentsOf: favoriteFile), key: keys.key())
+        return try JSONDecoder().decode([ServiceFavorite].self, from: data)
+    }
+
+    func saveFavorites(_ favorites: [ServiceFavorite]) throws {
+        try locked {
+            let key = try keys.prepare(legacy: nil)
+            try persist(JSONEncoder().encode(favorites), key: SymmetricKey(data: key), destination: favoriteFile)
+        }
+    }
+
+    private func persist(_ plaintext: Data, key: SymmetricKey, destination: URL? = nil) throws {
         guard let sealed = try AES.GCM.seal(plaintext, using: key, authenticating: Self.magic).combined else {
             throw PermitStorageError.writeFailed
         }
@@ -628,7 +645,7 @@ struct PermitFile {
         guard manager.createFile(atPath: temporary.path, contents: Self.magic + sealed, attributes: [.posixPermissions: 0o600]),
               try validate(temporary, type: S_IFREG, mode: 0o600),
               try open(Data(contentsOf: temporary), key: key) == plaintext,
-              rename(temporary.path, file.path) == 0 else { throw PermitStorageError.writeFailed }
+              rename(temporary.path, (destination ?? file).path) == 0 else { throw PermitStorageError.writeFailed }
     }
 
     private func validate(_ url: URL, type: mode_t, mode: mode_t) throws -> Bool {

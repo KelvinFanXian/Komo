@@ -6,15 +6,37 @@ private struct SearchFieldFocusKey: FocusedValueKey {
     typealias Value = () -> Void
 }
 
+private struct FavoritesKey: FocusedValueKey {
+    typealias Value = () -> Void
+}
+
 extension FocusedValues {
+    var toggleFavorites: (() -> Void)? {
+        get { self[FavoritesKey.self] }
+        set { self[FavoritesKey.self] = newValue }
+    }
+
     var focusSearchField: (() -> Void)? {
         get { self[SearchFieldFocusKey.self] }
         set { self[SearchFieldFocusKey.self] = newValue }
     }
 }
 
+struct FavoriteFilterCommand: View {
+    let toggle: (() -> Void)?
+    var body: some View {
+        if let toggle {
+            Button("切换收藏筛选", action: toggle)
+                .keyboardShortcut("f", modifiers: [.command, .shift])
+        } else {
+            Button("切换收藏筛选") {}.disabled(true)
+        }
+    }
+}
+
 private struct SearchCommands: Commands {
     let isServiceSelected: Bool
+    @FocusedValue(\.toggleFavorites) private var toggleFavorites
     @FocusedValue(\.focusSearchField) private var focusSearchField
 
     var body: some Commands {
@@ -22,6 +44,7 @@ private struct SearchCommands: Commands {
             Button("搜索服务") { focusSearchField?() }
                 .keyboardShortcut("f", modifiers: .command)
                 .disabled(!isServiceSelected || focusSearchField == nil)
+            FavoriteFilterCommand(toggle: isServiceSelected ? toggleFavorites : nil)
         }
     }
 }
@@ -167,6 +190,7 @@ struct KomoApp: App {
             CommandGroup(after: .toolbar) {
                 Button("刷新服务") { Task { await store.refresh() } }
                     .keyboardShortcut("r", modifiers: .command)
+                    .disabled(module != .services)
             }
         }
 

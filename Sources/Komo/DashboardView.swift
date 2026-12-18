@@ -9,7 +9,7 @@ enum Palette {
     static let paper = Color(red: 0.985, green: 0.977, blue: 0.957)
 }
 
-private struct RuntimeLogo: View {
+struct RuntimeLogo: View {
     let runtime: ServiceRuntime
     let command: String
 
@@ -117,6 +117,8 @@ struct DashboardView: View {
     @FocusState private var searchFocused: Bool
     @State private var clickMonitor: Any?
     @State private var collapsedGroups: Set<ServiceGroup> = []
+    @State private var favoritesOnly = false
+    @State private var pendingRemoval: ServiceFavorite?
     @State private var pendingStop: StopRequest?
 
     private enum StopRequest {
@@ -150,28 +152,48 @@ struct DashboardView: View {
         }
     }
 
+    private var stopped: [ServiceFavorite] {
+        store.stoppedFavorites.filter { $0.matches(search: search) }
+    }
+
+    private var sections: [ServiceGroup] {
+        Set(store.groups + stopped.map(\.group)).sorted {
+            let order = $0.title.localizedStandardCompare($1.title)
+            return order == .orderedSame ? $0.sortKey < $1.sortKey : order == .orderedAscending
+        }
+    }
+
+    private func rows(_ group: ServiceGroup) -> [MonitoredService] {
+        store.services(in: group, matching: search).filter { !favoritesOnly || store.favorite(for: $0) != nil }
+    }
+
     private var visibleCount: Int {
-        store.groups.reduce(0) { $0 + store.services(in: $1, matching: search).count }
+        sections.reduce(stopped.count) { $0 + rows($1).count }
     }
 
     var body: some View {
         VStack(spacing: 0) {
             header
             Divider()
-            if store.visibleServices.isEmpty {
+            if store.visibleServices.isEmpty && store.stoppedFavorites.isEmpty {
                 emptyState
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 24) {
-                        ForEach(store.groups, id: \.self) { group in
-                            let items = store.services(in: group, matching: search)
-                            if !items.isEmpty {
-                                groupSection(group, items: items)
+                        ForEach(sections, id: \.self) { group in
+                            let items = rows(group)
+                            let saved = stopped.filter { $0.group == group }
+                            if !items.isEmpty || !saved.isEmpty {
+                                groupSection(group, items: items, saved: saved)
                             }
                         }
                         if visibleCount == 0 {
-                            ContentUnavailableView.search(text: search)
-                                .frame(maxWidth: .infinity)
+                            if favoritesOnly && search.isEmpty {
+                                ContentUnavailableView("当前范围没有收藏", systemImage: "star")
+                            } else {
+                                ContentUnavailableView.search(text: search)
+                                    .frame(maxWidth: .infinity)
+                            }
                         }
                     }
                     .padding(26)
@@ -183,6 +205,22 @@ struct DashboardView: View {
         .background(Palette.paper)
         .defaultFocus($searchFocused, false)
         .focusedSceneValue(\.focusSearchField, { searchFocused = true })
+        .focusedSceneValue(\.toggleFavorites, store.favorites.isEmpty ? nil : { favoritesOnly.toggle() })
+        .onChange(of: store.favorites.isEmpty) { if store.favorites.isEmpty { favoritesOnly = false } }
+        .sheet(item: $store.draft) { FavoriteSetup(draft: $0).environmentObject(store) }
+        .alert("取消收藏启动方式？", isPresented: Binding(
+            get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }
+        )) {
+            Button("取消收藏", role: .destructive) {
+                if let item = pendingRemoval { store.remove(item) }
+                pendingRemoval = nil
+            }
+            Button("保留", role: .cancel) { pendingRemoval = nil }
+        } message: {
+            if let item = pendingRemoval {
+                Text("\(item.name) · \(item.group.title)\n只移除收藏，保留项目文件和连接许可。")
+            }
+        }
         .task { store.startPolling() }
         .onAppear {
             DispatchQueue.main.async { clearSearchFocus() }
@@ -233,6 +271,16 @@ struct DashboardView: View {
     private var header: some View {
         HStack {
             Spacer()
+            if !store.favorites.isEmpty {
+                Button { favoritesOnly.toggle() } label: {
+                    Image(systemName: favoritesOnly ? "star.fill" : "star")
+                        .foregroundStyle(favoritesOnly ? Palette.amber : Color.secondary)
+                        .frame(width: 22, height: 18).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .hoverTip(favoritesOnly ? "显示全部服务 ⇧⌘F" : "只看收藏 ⇧⌘F")
+                .accessibilityLabel(favoritesOnly ? "显示全部服务" : "只看收藏")
+            }
             TextField("搜索分支、目录或端口", text: $search)
                 .textFieldStyle(.roundedBorder)
                 .controlSize(.small)
@@ -282,7 +330,7 @@ struct DashboardView: View {
         .padding(40)
     }
 
-    private func groupSection(_ group: ServiceGroup, items: [MonitoredService]) -> some View {
+    private func groupSection(_ group: ServiceGroup, items: [MonitoredService], saved: [ServiceFavorite]) -> some View {
         let collapsed = collapsedGroups.contains(group)
         let scope = group.isBranch ? "分支" : "目录"
         return VStack(alignment: .leading, spacing: 12) {
@@ -301,7 +349,7 @@ struct DashboardView: View {
                         Text(group.title)
                             .font(.system(.title3, design: .rounded, weight: .semibold))
                             .foregroundStyle(Palette.ink)
-                        Text("\(items.count)")
+                        Text("\(items.count + saved.count)")
                             .font(.caption.weight(.bold))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
@@ -312,14 +360,19 @@ struct DashboardView: View {
                 .buttonStyle(.plain)
                 .help("\(collapsed ? "展开" : "折叠")\(scope) \(group.title)\(group.isBranch ? "" : "；此目录当前未检出分支")")
                 Spacer()
-                ActionIconButton(title: "关闭\(scope) \(group.title) 的 \(items.count) 个服务", symbol: "power", tint: .red) {
-                    pendingStop = .group(group, items)
-                }
+                if !items.isEmpty {
+                    ActionIconButton(title: "关闭\(scope) \(group.title) 的 \(items.count) 个服务", symbol: "power", tint: .red) {
+                        pendingStop = .group(group, items)
+                    }
                     .disabled(store.isStopping)
+                }
             }
             if !collapsed {
                 ForEach(items) { service in
                     serviceCard(service)
+                }
+                ForEach(saved) { item in
+                    StoppedFavoriteRow(item: item) { pendingRemoval = item }
                 }
             }
         }
@@ -345,6 +398,16 @@ struct DashboardView: View {
                         .frame(width: 7, height: 7)
                         .help(service.isListening ? "监听中" : "未监听端口")
                         .accessibilityLabel(service.isListening ? "监听中" : "未监听端口")
+                    let favorite = store.favorite(for: service)
+                    if store.capturing.contains(service.pid) {
+                        ProgressView().controlSize(.mini).frame(width: 22, height: 22)
+                    } else {
+                        FavoriteStar(selected: favorite != nil, name: service.repositoryName) {
+                            if let favorite { store.remove(favorite) }
+                            else { Task { await store.capture(service) } }
+                        }
+                        .disabled(favorite.map { store.starting.contains($0.id) } == true)
+                    }
                     if hasListeningPeer {
                         Image(systemName: "square.on.square")
                             .font(.caption)
@@ -416,6 +479,10 @@ struct DashboardView: View {
             Label("\(store.visibleServices.count) 个服务 · \(store.groups.count) 组", systemImage: "circle.fill")
                 .font(.caption)
                 .foregroundStyle(Palette.teal)
+            if !store.stoppedFavorites.isEmpty {
+                Label("\(store.stoppedFavorites.count) 个已停止", systemImage: "star.fill")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Spacer()
             if !store.hiddenServices.isEmpty {
                 ActionIconButton(title: "恢复隐藏的服务", symbol: "eye") { store.restoreHidden() }

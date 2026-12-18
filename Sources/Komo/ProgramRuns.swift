@@ -65,6 +65,26 @@ final class ProgramRuns: @unchecked Sendable {
     private var loaded = false
     private var records = [Record]()
     private var processes = [UUID: Process]()
+    // Only in memory while the exact child is alive. Never capture its environment.
+    private var recipes = [UUID: ProgramRequest]()
+
+    func recipe(for pid: Int32) -> ProgramRequest? {
+        lock.withLock {
+            guard let child = processes.first(where: { $0.value.processIdentifier == pid && $0.value.isRunning })
+            else { return nil }
+            return recipes[child.key]
+        }
+    }
+
+    // A previous desktop may have started this process. Its journal has no
+    // connection mapping, so require a managed recipe rather than guessing.
+    func previouslyManaged(_ pid: Int32) throws -> Bool {
+        try lock.withLock {
+            try load()
+            return records.contains { $0.pid == pid && ($0.state == .unknown || $0.state.active) }
+        }
+    }
+
     private var ports = [UUID: UInt16]()
     private let unavailable = DatabaseReadError("local_state_unavailable")
 
@@ -206,6 +226,9 @@ final class ProgramRuns: @unchecked Sendable {
                     try child.run()
                     diagnostics?.drain()
                     self.processes[id] = child
+                    var recipe = payload
+                    recipe.idempotencyKey = nil
+                    self.recipes[id] = try? recipe.managedRequest()
                     if let port = review.port, port > 0 { self.ports[id] = port }
                     self.change(id) {
                         $0.pid = child.processIdentifier
@@ -243,6 +266,7 @@ final class ProgramRuns: @unchecked Sendable {
         lock.withLock {
             ports[id] = nil
             processes[id] = nil
+            recipes[id] = nil
             change(id) {
                 $0.exitCode = code
                 if code != 0 && $0.state != .cancelling { $0.failure = failure }
